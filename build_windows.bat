@@ -1,11 +1,11 @@
 @echo off
 REM ===========================================================================
-REM  Foundry - one-click Windows build
+REM  Combwarp - one-click Windows build
 REM
 REM  Double-click this file. It will:
 REM    1. check you have CMake, Git and Visual Studio (with C++)
 REM    2. download JUCE the first time (a few minutes)
-REM    3. build Foundry.vst3 (64-bit, Release)
+REM    3. build Combwarp.vst3 (64-bit, Release)
 REM    4. install it to C:\Program Files\Common Files\VST3
 REM       (Windows asks for permission for this one step)
 REM
@@ -44,7 +44,7 @@ set "STAGE=checks"
 
 echo.
 echo ==============================================================
-echo   Building Foundry (VST3)
+echo   Building Combwarp (VST3)
 echo ==============================================================
 
 REM ---------------------------------------------------------------- checks
@@ -130,7 +130,7 @@ if "%DO_CLEAN%"=="1" (
 
 REM A setup that failed last time (e.g. the compiler check) is not reused:
 REM CMake would keep the broken result. The downloaded JUCE is kept.
-if exist "build\CMakeCache.txt" if not exist "build\.foundry-configured" (
+if exist "build\CMakeCache.txt" if not exist "build\.combwarp-configured" (
     echo   The last setup did not finish - starting it fresh.
     del /q "build\CMakeCache.txt" 2>nul
     if exist "build\CMakeFiles" rmdir /s /q "build\CMakeFiles"
@@ -152,23 +152,23 @@ set "STAGE=configure"
 echo.
 echo [1/3] Configuring  ^(the first run downloads JUCE - this can take a few minutes^)
 set "TOOLSET_ARG="
-if defined FOUNDRY_TEST_TOOLSET set "TOOLSET_ARG=-T %FOUNDRY_TEST_TOOLSET%"
-if exist "build\.foundry-configured" del /q "build\.foundry-configured"
+if defined COMBWARP_TEST_TOOLSET set "TOOLSET_ARG=-T %COMBWARP_TEST_TOOLSET%"
+if exist "build\.combwarp-configured" del /q "build\.combwarp-configured"
 cmake -B build -G "%GEN%" -A x64 %TOOLSET_ARG% "-DCMAKE_GENERATOR_INSTANCE=%VSPATH%" > "%CONFIG_LOG%" 2>&1
 if errorlevel 1 goto :diagnose
-echo ok> "build\.foundry-configured"
+echo ok> "build\.combwarp-configured"
 
 REM ----------------------------------------------------------------- build
 set "STAGE=build"
 echo.
-echo [2/3] Building Foundry.vst3  ^(5-25 minutes the first time, much faster after^)
+echo [2/3] Building Combwarp.vst3  ^(5-25 minutes the first time, much faster after^)
 echo.
-cmake --build build --config Release --target Foundry_VST3 -- /m /nologo /v:minimal /fl "/flp:logfile=%BUILD_LOG%;verbosity=normal"
+cmake --build build --config Release --target Combwarp_VST3 -- /m /nologo /v:minimal /fl "/flp:logfile=%BUILD_LOG%;verbosity=normal"
 if errorlevel 1 goto :diagnose
 
-set "SRC=%CD%\build\Foundry_artefacts\Release\VST3\Foundry.vst3"
+set "SRC=%CD%\build\Combwarp_artefacts\Release\VST3\Combwarp.vst3"
 if not exist "%SRC%" (
-    set "WHY=The build said it succeeded, but Foundry.vst3 is missing."
+    set "WHY=The build said it succeeded, but Combwarp.vst3 is missing."
     set "FIX=Run 'build_windows.bat clean' to rebuild from scratch."
     goto :failed
 )
@@ -183,12 +183,12 @@ if "%DO_INSTALL%"=="0" (
 
 set "STAGE=install"
 set "DESTDIR=%CommonProgramFiles%\VST3"
-set "DEST=%DESTDIR%\Foundry.vst3"
+set "DEST=%DESTDIR%\Combwarp.vst3"
 echo.
 echo [3/3] Installing to %DESTDIR%
 
 tasklist /fi "imagename eq FL64.exe" 2>nul | find /i "FL64.exe" >nul
-if not errorlevel 1 echo   Note: FL Studio is open. If it has Foundry loaded, the install can't replace it - close FL first.
+if not errorlevel 1 echo   Note: FL Studio is open. If it has Combwarp loaded, the install can't replace it - close FL first.
 
 REM Try without admin rights first (works if you already have write access).
 robocopy "%SRC%" "%DEST%" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>nul
@@ -205,8 +205,8 @@ if "%RC%"=="99" (
     goto :failed
 )
 if %RC% geq 8 (
-    set "WHY=Could not copy Foundry.vst3 into !DESTDIR!."
-    set "FIX=Close FL Studio (or any DAW using Foundry) and run the script again. Or copy this folder yourself into !DESTDIR!:  !SRC!"
+    set "WHY=Could not copy Combwarp.vst3 into !DESTDIR!."
+    set "FIX=Close FL Studio (or any DAW using Combwarp) and run the script again. Or copy this folder yourself into !DESTDIR!:  !SRC!"
     goto :failed
 )
 
@@ -216,9 +216,9 @@ echo   Installed: %DEST%
 :success
 echo.
 echo ==============================================================
-echo   SUCCESS - Foundry built.
+echo   SUCCESS - Combwarp built.
 if "%DO_INSTALL%"=="1" echo   In FL Studio: Options ^> Manage plugins ^> Find installed plugins,
-if "%DO_INSTALL%"=="1" echo   then load Foundry on an instrument channel.
+if "%DO_INSTALL%"=="1" echo   then load Combwarp as an effect on any mixer insert.
 echo ==============================================================
 goto :end
 
@@ -261,18 +261,18 @@ call :match "TRK0005"   "Visual Studio's C++ compiler (cl.exe) could not be foun
 call :match "MSB8020"   "Visual Studio's C++ build tools (the MSVC v14x toolset) are missing from the install CMake used."  "Visual Studio Installer > Modify > Individual components: tick 'MSVC v143 - VS 2022 C++ x64/x86 build tools (Latest)'. Then run 'build_windows.bat clean'."
 call :match "MSB8036"   "The Windows SDK that CMake picked is not installed (or only partly)."  "Visual Studio Installer > Modify > Individual components: tick the newest 'Windows 11 SDK' (or Repair Visual Studio). Then run 'build_windows.bat clean'."
 call :match "kernel32.lib" "The Windows SDK is incomplete - its libraries are missing."  "Visual Studio Installer > Modify > Individual components: re-tick the newest 'Windows 11 SDK' (or Repair). Then run 'build_windows.bat clean'."
-call :match "Access is denied" "Windows blocked the compiler (usually antivirus, or a protected / network / removable drive)."  "Clone into a plain folder on C: such as C:\dev\Foundry, or add the folder to your antivirus exclusions, then run 'build_windows.bat clean'."
-call :match "No CMAKE_CXX_COMPILER could be found"     "CMake could not run Visual Studio's C++ compiler (its test compile failed)."  "Read build-logs\compiler-check-errors.txt for the exact reason. If it is empty: Visual Studio Installer > Repair, make sure the newest 'Windows 11 SDK' is ticked, try a folder on C: (e.g. C:\dev\Foundry), then 'build_windows.bat clean'."
+call :match "Access is denied" "Windows blocked the compiler (usually antivirus, or a protected / network / removable drive)."  "Clone into a plain folder on C: such as C:\dev\Combwarp, or add the folder to your antivirus exclusions, then run 'build_windows.bat clean'."
+call :match "No CMAKE_CXX_COMPILER could be found"     "CMake could not run Visual Studio's C++ compiler (its test compile failed)."  "Read build-logs\compiler-check-errors.txt for the exact reason. If it is empty: Visual Studio Installer > Repair, make sure the newest 'Windows 11 SDK' is ticked, try a folder on C: (e.g. C:\dev\Combwarp), then 'build_windows.bat clean'."
 call :match "could not find any instance of Visual Studio" "CMake could not find Visual Studio."  "Install Visual Studio 2022 with 'Desktop development with C++', then run again."
 call :match "Failed to clone repository"               "Downloading JUCE failed."  "Check your internet connection (or firewall / antivirus blocking git), then run again."
 call :match "Could not resolve host"                   "No internet connection while downloading JUCE."  "Connect to the internet and run the script again (only the first build needs it)."
 call :match "does not match the generator used previously" "The build folder belongs to a different Visual Studio."  "Run 'build_windows.bat clean'."
-call :match "LNK1104"                                  "A file the build writes is locked - usually Foundry.vst3 loaded in FL Studio."  "Close FL Studio (and any other DAW), then run the script again."
-call :match "being used by another process"            "A file is locked by another program - usually FL Studio with Foundry loaded."  "Close FL Studio (and any other DAW), then run the script again."
+call :match "LNK1104"                                  "A file the build writes is locked - usually Combwarp.vst3 loaded in FL Studio."  "Close FL Studio (and any other DAW), then run the script again."
+call :match "being used by another process"            "A file is locked by another program - usually FL Studio with Combwarp loaded."  "Close FL Studio (and any other DAW), then run the script again."
 call :match "out of heap space"                        "The compiler ran out of memory."  "Close other programs and run the script again (it resumes where it stopped)."
 call :match "C1060"                                    "The compiler ran out of memory."  "Close other programs and run the script again (it resumes where it stopped)."
 call :match "not enough space on the disk"             "The disk is full."  "Free up a few GB (the build needs about 3 GB) and run again."
-call :match "error C"                                  "Foundry's code failed to compile."  "Send the errors below (or build-logs\errors.txt) so the code can be fixed."
+call :match "error C"                                  "Combwarp's code failed to compile."  "Send the errors below (or build-logs\errors.txt) so the code can be fixed."
 
 :failed
 set "EXITCODE=1"

@@ -1,6 +1,6 @@
 name: Build Windows VST3
 
-# Builds Foundry.vst3 on GitHub's Windows machine (a complete Visual Studio is
+# Builds Combwarp.vst3 on GitHub's Windows machine (a complete Visual Studio is
 # already installed there) and publishes it as a downloadable zip.
 # Free and unlimited on a public repository.
 
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   vst3:
-    name: Foundry.vst3
+    name: Combwarp.vst3
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -27,19 +27,19 @@ jobs:
         run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 
       - name: Build VST3
-        run: cmake --build build --config Release --target Foundry_VST3 --parallel
+        run: cmake --build build --config Release --target Combwarp_VST3 --parallel
 
-      # Put the plugin inside a real Foundry.vst3 folder, so the downloaded zip
+      # Put the plugin inside a real Combwarp.vst3 folder, so the downloaded zip
       # can be copied straight into C:\Program Files\Common Files\VST3.
       - name: Stage
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\vst3 | Out-Null
-          Copy-Item -Recurse -Force "build\Foundry_artefacts\Release\VST3\Foundry.vst3" "dist\vst3\Foundry.vst3"
+          Copy-Item -Recurse -Force "build\Combwarp_artefacts\Release\VST3\Combwarp.vst3" "dist\vst3\Combwarp.vst3"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Foundry-VST3-Windows-x64
+          name: Combwarp-VST3-Windows-x64
           path: dist/vst3
 
   # Separate job: a failing test turns this job red, never the plugin build,
@@ -52,13 +52,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DFOUNDRY_BUILD_TESTS=ON
+        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCOMBWARP_BUILD_TESTS=ON
 
       - name: Build tests
-        run: cmake --build build --config Release --target FoundryEngineTest FoundryPlaybackTest --parallel
+        run: cmake --build build --config Release --target CombwarpEngineTest --parallel
 
       - name: Engine tests
-        run: build\FoundryEngineTest_artefacts\Release\FoundryEngineTest.exe
-
-      - name: Playback tests
-        run: build\FoundryPlaybackTest_artefacts\Release\FoundryPlaybackTest.exe
+        run: build\CombwarpEngineTest_artefacts\Release\CombwarpEngineTest.exe

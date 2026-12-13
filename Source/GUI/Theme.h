@@ -1,38 +1,65 @@
 #pragma once
 
-#include "../Params/ParamIDs.h"
+#include <juce_gui_basics/juce_gui_basics.h>
 
-namespace pt
+namespace cw::ui
 {
+    namespace col
+    {
+        const juce::Colour bg          { 0xff111316 };
+        const juce::Colour shell       { 0xff16181c };
+        const juce::Colour panel       { 0xff1b1e22 };
+        const juce::Colour panelHi     { 0xff212429 };
+        const juce::Colour strip       { 0xff141619 };
+        const juce::Colour border      { 0xff2c3036 };
+        const juce::Colour well        { 0xff0e1012 };
+        const juce::Colour track       { 0xff353a41 };
+        const juce::Colour accent      { 0xff6ee2f0 };
+        const juce::Colour accentDim   { 0xff3c9eab };
+        const juce::Colour accentDeep  { 0xff1d5960 };
+        const juce::Colour macroMod    { 0xffa98bff };
+        const juce::Colour text        { 0xffd8dee5 };
+        const juce::Colour textDim     { 0xff8b929b };
+        const juce::Colour textFaint   { 0xff5b6169 };
+    }
 
-//==============================================================================
-/** The plugin's whole colour language in one place. Every panel, knob and
-    button derives its colour from one of these eight, rather than each
-    component picking its own - which is the difference between a UI that
-    reads as one designed thing and one that reads as a pile of controls.
+    inline juce::Font font (float size, bool bold = false)
+    {
+        return juce::Font (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain));
+    }
 
-    Swap the hex values below to reskin the whole plugin. Nothing else needs
-    to change: the look-and-feel and every GUI component only ever reads
-    through a Theme, never a literal colour. */
-struct Theme
-{
-    juce::Colour bgTop, bgBottom;
-    juce::Colour panel, panelEdge;
-    juce::Colour accent, accentAlt;
-    juce::Colour text, textDim;
-};
+    inline juce::Font mono (float size, bool bold = false)
+    {
+        return juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), size,
+                                              bold ? juce::Font::bold : juce::Font::plain));
+    }
 
-/** The theme currently in use. New components start from this; open
-    editors are re-skinned through their setTheme() chain. */
-const Theme& getTheme() noexcept;
+    /** Rounded panel with a 1px border. */
+    inline void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, float radius = 8.0f,
+                           juce::Colour fill = col::panel)
+    {
+        g.setColour (fill);
+        g.fillRoundedRectangle (r, radius);
+        g.setColour (col::border);
+        g.drawRoundedRectangle (r.reduced (0.5f), radius, 1.0f);
+    }
 
-/** The built-in colour schemes, in menu order: Orange (the original forged
-    steel and molten metal), Purple, Green, Blue and Red. */
-const juce::StringArray& themeNames();
-const Theme& themeByName (const juce::String& name) noexcept;
+    /** The dotted grip used as a drag handle. */
+    inline void drawDots (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c = col::track)
+    {
+        g.setColour (c);
+        for (float y = r.getY() + 2.0f; y < r.getBottom(); y += 4.0f)
+            for (float x = r.getX() + 2.0f; x < r.getRight(); x += 4.0f)
+                g.fillRect (x - 0.75f, y - 0.75f, 1.5f, 1.5f);
+    }
 
-/** Makes `name` the current theme (unknown names fall back to Orange). */
-void setCurrentTheme (const juce::String& name);
-juce::String currentThemeName();
-
-} // namespace pt
+    /** Small all-caps section label. */
+    inline void drawCaption (juce::Graphics& g, const juce::String& s, juce::Rectangle<int> r,
+                             juce::Colour c = col::textDim, float size = 11.5f,
+                             juce::Justification j = juce::Justification::centred)
+    {
+        g.setColour (c);
+        g.setFont (font (size));
+        g.drawText (s, r, j, false);
+    }
+}
