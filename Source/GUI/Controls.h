@@ -161,7 +161,7 @@ namespace cw::ui
 
     //==========================================================================
     /** Round on/off indicator for a bool parameter. */
-    class PowerDot : public juce::Component
+    class PowerDot : public juce::Component, public juce::SettableTooltipClient
     {
     public:
         PowerDot (Proc&, int paramIndex);

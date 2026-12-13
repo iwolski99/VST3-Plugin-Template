@@ -93,6 +93,7 @@ public:
     /** Used by tests: drives the processor with a host-like transport. */
     struct TestTransport { bool playing = false; double bpm = 120.0; double ppq = 0.0; };
     std::optional<TestTransport> testTransport;
+    double getRotationPhaseForTests() const noexcept { return comb.getRotationPhase(); }
 
 private:
     float effective (int index) const noexcept;   // de-normalised, modulated
@@ -115,7 +116,13 @@ private:
     cw::dsp::Ott ott;
     cw::dsp::TwoBandEq eq;
 
-    juce::AudioBuffer<float> dryBuffer, wetBuffer;
+    juce::AudioBuffer<float> dryBuffer, wetBuffer, lowBuffer, splitDryBuffer;
+
+    // Linkwitz-Riley 4th-order sub split: [channel][lp1, lp2, hp1, hp2]
+    std::array<std::array<cw::dsp::Biquad, 4>, 2> splitFilters;
+    float splitFreqSet = -1.0f;
+    cw::dsp::Ramp splitR;
+    std::array<int, 128> notePositions {};
     std::array<cw::dsp::OnePole, 2> dcBlock;
     cw::dsp::Ramp wetGainR, mixR, outR, bypassR;
 

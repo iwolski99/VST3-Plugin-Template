@@ -64,6 +64,11 @@ void CombwarpAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 
     dryBuffer.setSize (2, maxBlock, false, true, true);
     wetBuffer.setSize (2, maxBlock, false, true, true);
+    lowBuffer.setSize (2, maxBlock, false, true, true);
+    splitDryBuffer.setSize (2, maxBlock, false, true, true);
+    for (auto& ch : splitFilters) for (auto& f : ch) f.reset();
+    splitFreqSet = -1.0f;
+    splitR.primed = false;
     for (auto& d : dcBlock) { d.setCutoff (6.0, fs); d.reset(); }
     for (auto* r : { &wetGainR, &mixR, &outR, &bypassR }) r->primed = false;
     lfoSmoothed.fill (0.0f);
@@ -223,6 +228,8 @@ void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         // Host sent a bigger block than announced: grow (rare, not real-time safe but correct).
         dryBuffer.setSize (2, numSamples, false, true, true);
         wetBuffer.setSize (2, numSamples, false, true, true);
+        lowBuffer.setSize (2, numSamples, false, true, true);
+        splitDryBuffer.setSize (2, numSamples, false, true, true);
     }
 
     //== transport ===========================================================
@@ -243,9 +250,13 @@ void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     }
     bpm = juce::jlimit (20.0, 999.0, bpm);
 
+    // Note-ons retrigger at their exact sample: sub-blocks are cut at each one.
+    int numNotes = 0;
     for (const auto meta : midi)
-        if (meta.getMessage().isNoteOn())
-            retriggerPending = true;
+        if (meta.getMessage().isNoteOn() && numNotes < (int) notePositions.size())
+            notePositions[(size_t) numNotes++] = juce::jlimit (0, numSamples - 1, meta.samplePosition);
+    std::sort (notePositions.begin(), notePositions.begin() + numNotes);
+    int nextNote = 0;
     if (playing && ! wasPlaying)
         retriggerPending = true;
     wasPlaying = playing;
@@ -257,9 +268,16 @@ void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     }
 
     //== sub-blocks ==========================================================
-    for (int start = 0; start < numSamples; start += kSubBlock)
+    for (int start = 0, n = 0; start < numSamples; start += n)
     {
-        const int n = std::min (kSubBlock, numSamples - start);
+        while (nextNote < numNotes && notePositions[(size_t) nextNote] <= start)
+        {
+            retriggerPending = true;
+            ++nextNote;
+        }
+        n = std::min (kSubBlock, numSamples - start);
+        if (nextNote < numNotes)
+            n = std::min (n, notePositions[(size_t) nextNote] - start);
         const double subPpq = ppq + (double) start / fs * bpm / 60.0;
 
         updateModulation (n, bpm, playing, subPpq);
@@ -302,6 +320,39 @@ void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         s.clipCeilDb  = effective (clipCeiling);
 
         float* wetPtrs[2] = { wetBuffer.getWritePointer (0, start), wetBuffer.getWritePointer (numCh > 1 ? 1 : 0, start) };
+
+        // Sub split: lows go around the comb (and still through the FX).
+        // LR4 bands sum back to an allpass: flat level, no latency.
+        {
+            const float sf = effective (subFreq);
+            if (std::abs (sf - splitFreqSet) > 0.01f)
+            {
+                splitFreqSet = sf;
+                for (auto& ch : splitFilters)
+                {
+                    ch[0].set (dsp::Biquad::lowpass, fs, sf, 0.70710678);
+                    ch[1].set (dsp::Biquad::lowpass, fs, sf, 0.70710678);
+                    ch[2].set (dsp::Biquad::highpass, fs, sf, 0.70710678);
+                    ch[3].set (dsp::Biquad::highpass, fs, sf, 0.70710678);
+                }
+            }
+            splitR.set (params[subSplit]->getValue() > 0.5f ? 1.0f : 0.0f, n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float sw = splitR.next();
+                for (int c = 0; c < numCh; ++c)
+                {
+                    auto& f = splitFilters[(size_t) c];
+                    const float x = wetPtrs[c][i];
+                    const float lo = f[1].process (f[0].process (x));
+                    const float hi = f[3].process (f[2].process (x));
+                    wetPtrs[c][i] = x + (hi - x) * sw;
+                    lowBuffer.setSample (c, start + i, lo * sw);
+                    splitDryBuffer.setSample (c, start + i, x + (lo + hi - x) * sw);
+                }
+            }
+        }
+
         comb.process (wetPtrs, numCh, n, s);
 
         // wet gain, DC filter, dry/wet mix
@@ -316,7 +367,8 @@ void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             {
                 float w = wetPtrs[c][i] * g;
                 if (dc) w = dcBlock[(size_t) c].hp (w);
-                const float d = dryBuffer.getSample (c, start + i);
+                w += lowBuffer.getSample (c, start + i);
+                const float d = splitDryBuffer.getSample (c, start + i);
                 outPtrs[c][i] = d + (w - d) * m;
             }
         }

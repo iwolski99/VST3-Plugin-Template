@@ -320,14 +320,15 @@ void PhaserPanel::paint (juce::Graphics& g)
 //==============================================================================
 FeedbackPanel::FeedbackPanel (Proc& p)
     : proc (p),
-      fbPower (p, fbOn), clipPower (p, clipOn),
+      fbPower (p, fbOn), clipPower (p, clipOn), subPower (p, subSplit), dcPower (p, dcFilter),
       tonePad (p, fbFreq, fbWidth),
       amount (p, fbAmount, "AMOUNT"), delayTime (p, fbDelay, "DELAY"),
-      clipDriveS (p, clipDrive, "DRIVE"), clipCeilS (p, clipCeiling, "CEILING"),
-      polarity (p, fbPolarity), dc (p, dcFilter)
+      clipDriveS (p, clipDrive, "DRIVE"), clipCeilS (p, clipCeiling, "CEILING"), subFreqS (p, subFreq, "FREQ"),
+      polarity (p, fbPolarity)
 {
     for (juce::Component* c : std::initializer_list<juce::Component*> { &fbPower, &clipPower, &tonePad, &amount, &delayTime,
-                                                                         &clipDriveS, &clipCeilS, &polarity, &dc })
+                                                                         &clipDriveS, &clipCeilS, &polarity, &subPower,
+                                                                         &dcPower, &subFreqS })
         addAndMakeVisible (c);
 
     tonePad.background = [this] (juce::Graphics& g, juce::Rectangle<float> r)
@@ -363,7 +364,8 @@ FeedbackPanel::FeedbackPanel (Proc& p)
         return proc.param (clipCeiling)->getValue();
     };
     polarity.setTooltip ("Feedback polarity");
-    dc.setTooltip ("Removes DC offset from the wet signal");
+    subPower.setTooltip ("Sub split: keeps everything below FREQ out of the comb (Linkwitz-Riley, no latency). The FX still process it.");
+    dcPower.setTooltip ("Removes DC offset from the wet signal");
 }
 
 void FeedbackPanel::resized()
@@ -374,10 +376,13 @@ void FeedbackPanel::resized()
     delayTime.setBounds (160, 82, 106, 34);
     polarity.setBounds (292, 36, 36, 62);
 
-    clipPower.setBounds (404, 40, 14, 14);
-    clipDriveS.setBounds (402, 60, 122, 28);
-    clipCeilS.setBounds (402, 90, 122, 28);
-    dc.setBounds (552, 40, 30, 48);
+    clipPower.setBounds (398, 40, 14, 14);
+    clipDriveS.setBounds (396, 60, 108, 28);
+    clipCeilS.setBounds (396, 90, 108, 28);
+
+    subPower.setBounds (520, 40, 14, 14);
+    subFreqS.setBounds (516, 60, 72, 28);
+    dcPower.setBounds (520, 102, 14, 14);
 }
 
 void FeedbackPanel::paint (juce::Graphics& g)
@@ -395,15 +400,19 @@ void FeedbackPanel::paint (juce::Graphics& g)
     drawCaption (g, "UTILITY", { 380, 0, 220, 26 }, col::text, 12.0f);
 
     drawCaption (g, "POLARITY", { 266, 100, 90, 16 });
-    drawCaption (g, "DC FILTER", { 530, 100, 74, 16 });
-
-    // clipper well
-    auto well = juce::Rectangle<float> (394.0f, 34.0f, 140.0f, 90.0f);
-    g.setColour (col::well);
-    g.fillRoundedRectangle (well, 6.0f);
+    // clipper and sub-split wells
+    for (auto well : { juce::Rectangle<float> (388.0f, 34.0f, 122.0f, 90.0f), juce::Rectangle<float> (512.0f, 34.0f, 82.0f, 90.0f) })
+    {
+        g.setColour (col::well);
+        g.fillRoundedRectangle (well, 6.0f);
+        g.setColour (col::border);
+        g.drawRoundedRectangle (well, 6.0f, 1.0f);
+    }
     g.setColour (col::border);
-    g.drawRoundedRectangle (well, 6.0f, 1.0f);
-    drawCaption (g, "CLIPPER", { 424, 39, 100, 16 }, col::text, 12.0f, juce::Justification::centredLeft);
+    g.fillRect (516.0f, 95.0f, 74.0f, 1.0f);
+    drawCaption (g, "CLIPPER", { 418, 39, 90, 16 }, col::text, 12.0f, juce::Justification::centredLeft);
+    drawCaption (g, "SUB", { 540, 39, 50, 16 }, col::text, 12.0f, juce::Justification::centredLeft);
+    drawCaption (g, "DC", { 540, 101, 50, 16 }, col::text, 12.0f, juce::Justification::centredLeft);
 }
 
 //==============================================================================

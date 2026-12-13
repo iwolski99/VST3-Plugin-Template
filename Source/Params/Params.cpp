@@ -16,6 +16,7 @@ namespace
         { "fbOn", "Feedback On" }, { "fbAmount", "FB Amount" }, { "fbDelay", "FB Delay" }, { "fbPolarity", "FB Polarity" },
         { "fbFreq", "FB Tone" }, { "fbWidth", "FB Width" },
         { "clipOn", "Clipper" }, { "clipDrive", "Clip Drive" }, { "clipCeiling", "Clip Ceiling" }, { "dcFilter", "DC Filter" },
+        { "subSplit", "Sub Split" }, { "subFreq", "Sub Split Freq" },
         { "distOn", "Distort On" }, { "distType", "Distort Type" }, { "distDrive", "Dist Drive" }, { "distOut", "Dist Out" }, { "distMix", "Dist Mix" },
         { "filtOn", "Filter On" }, { "filtType", "Filter Type" }, { "filtCutoff", "Flt Cutoff" }, { "filtRes", "Flt Res" },
         { "filtDrive", "Flt Drive" }, { "filtMorph", "Flt Morph" }, { "filtMix", "Flt Mix" },
@@ -215,6 +216,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     fl (clipDrive, { 0.0f, 24.0f }, 6.0f, dbText);
     fl (clipCeiling, { -24.0f, 0.0f }, -6.0f, dbText);
     bo (dcFilter, true);
+    bo (subSplit, false);
+    fl (subFreq, logRange (30.0f, 400.0f), 100.0f, hzText);
 
     bo (distOn, false);
     ch (distType, distTypeNames(), 0);

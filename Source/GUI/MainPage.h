@@ -73,11 +73,10 @@ namespace cw::ui
 
     private:
         Proc& proc;
-        PowerDot fbPower, clipPower;
+        PowerDot fbPower, clipPower, subPower, dcPower;
         XYPad tonePad;
-        MiniSlider amount, delayTime, clipDriveS, clipCeilS;
+        MiniSlider amount, delayTime, clipDriveS, clipCeilS, subFreqS;
         PolarityButtons polarity;
-        PillSwitch dc;
     };
 
     /** Visualiser + readouts + the Phaser/Feedback switch and panels. */
@@ -88,6 +87,7 @@ namespace cw::ui
         void paint (juce::Graphics&) override;
         void resized() override;
         Spectrogram& getSpectrogram() noexcept { return spectrogram; }
+        void showSection (int i) { sectionSwitch.setSelected (i, true); }
 
     private:
         Proc& proc;

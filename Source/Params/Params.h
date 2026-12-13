@@ -21,6 +21,7 @@ namespace cw
         // feedback + utility
         fbOn, fbAmount, fbDelay, fbPolarity, fbFreq, fbWidth,
         clipOn, clipDrive, clipCeiling, dcFilter,
+        subSplit, subFreq,
 
         // FX: distort
         distOn, distType, distDrive, distOut, distMix,

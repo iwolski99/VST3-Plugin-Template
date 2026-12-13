@@ -163,6 +163,76 @@ int main()
         check (std::abs (a - b2) > 1.0e-3f, "LFO moves its target");
     }
 
+    std::cout << "Sub split\n";
+    {
+        p->getPresets().load (0);
+        p->setParam (widthAmount, 0.0f);
+        p->setParam (rate, 0.0f);
+        p->setParam (delay, 10.0f);          // notches at 50, 150, 250 Hz ...
+        p->prepareToPlay (kFs, kBlock);      // rotation back to 0
+        flush (*p);
+        const float off50 = sineRms (*p, 50.0);
+        p->setParam (subSplit, 1.0f);
+        p->setParam (subFreq, 100.0f);
+        flush (*p);
+        const float on50 = sineRms (*p, 50.0), on250 = sineRms (*p, 250.0);
+        check (off50 < ref * 0.1f, "without the split the comb notches 50 Hz (" + juce::String (off50 / ref, 3) + ")");
+        check (on50 > ref * 0.85f, "with the split 50 Hz bypasses the comb (" + juce::String (on50 / ref, 3) + ")");
+        check (on250 < ref * 0.15f, "...while 250 Hz is still combed (" + juce::String (on250 / ref, 3) + ")");
+        p->setParam (delay, 0.0f);
+        p->setParam (widthAmount, 8.0f);
+        p->setParam (mix, 0.0f);
+        flush (*p);
+        check (std::abs (sineRms (*p, 100.0) - ref) < ref * 0.02f, "split bands recombine at full level at the crossover");
+        p->setParam (subSplit, 0.0f);
+        p->setParam (mix, 100.0f);
+    }
+
+    std::cout << "Retrigger\n";
+    {
+        auto phaseAfterNote = [&] (bool retrig, int noteAt)
+        {
+            p->getPresets().load (0);
+            p->setParam (lfoParam (0, lfoSync), 1.0f);
+            p->setParam (lfoParam (0, lfoDiv), (float) lfoDivNames().indexOf ("1/4"));
+            p->setParam (lfoParam (0, lfoRetrig), retrig ? 1.0f : 0.0f);
+            p->testTransport = CombwarpAudioProcessor::TestTransport { true, 120.0, 0.0 };
+            juce::AudioBuffer<float> b (2, kBlock);
+            juce::MidiBuffer none;
+            for (int k = 0; k < 40; ++k)   // ~0.2 s of playback: phase is far from 0
+            {
+                b.clear();
+                p->processBlock (b, none);
+                p->testTransport->ppq += kBlock / kFs * 2.0;
+            }
+            juce::MidiBuffer note;
+            note.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), noteAt);
+            b.clear();
+            p->processBlock (b, note);
+            p->testTransport.reset();
+            // samples elapsed since the note, as a fraction of one 1/4 cycle (0.5 s at 120 bpm)
+            return std::pair<float, float> (p->lfoPhase[0].load(), (float) (kBlock - noteAt) / (float) (kFs * 0.5));
+        };
+        const auto on = phaseAfterNote (true, 200);
+        check (std::abs (on.first - on.second) < 0.02f, "LFO restarts at the note (phase " + juce::String (on.first, 3)
+                                                         + ", expected " + juce::String (on.second, 3) + ")");
+        const auto off = phaseAfterNote (false, 200);
+        check (std::abs (off.first - on.second) > 0.05f, "without retrigger it follows the song (phase " + juce::String (off.first, 3) + ")");
+
+        // phaser rate retrigger: rotation restarts at the note
+        p->getPresets().load (0);
+        p->setParam (rate, 3.0f);
+        p->setParam (rateRetrig, 1.0f);
+        sineRms (*p, 200.0, 0.3);
+        juce::AudioBuffer<float> b (2, kBlock);
+        juce::MidiBuffer note;
+        note.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 100);
+        b.clear();
+        p->processBlock (b, note);
+        const double expected = 3.0 * (kBlock - 100) / kFs;
+        check (std::abs (p->getRotationPhaseForTests() - expected) < 0.01, "phaser sweep restarts at the note");
+    }
+
     p->releaseResources();
     std::cout << (failures == 0 ? "\nALL PASSED\n" : "\nFAILURES: " + std::to_string (failures) + "\n");
     return failures == 0 ? 0 : 1;

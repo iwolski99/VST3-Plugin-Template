@@ -15,6 +15,7 @@ class CombwarpAudioProcessorEditor : public juce::AudioProcessorEditor,
 public:
     static constexpr int kBaseWidth  = 620;
     static constexpr int kBaseHeight = 742;
+    static constexpr float kDefaultScale = 0.78f;   // opens ~22% smaller than the base layout
 
     explicit CombwarpAudioProcessorEditor (CombwarpAudioProcessor&);
     ~CombwarpAudioProcessorEditor() override;

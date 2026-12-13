@@ -78,8 +78,24 @@ int main (int argc, char** argv)
         proc->getPresets().load (5);
         ed.showPage (0);
         pump (*proc, 0.5, t);
-        if (auto* seg = ed.getMainPage().findChildWithID ("x")) (void) seg;
         snap (ed, out.getChildFile ("04-main-metal.png"), scale);
+        ed.getMainPage().showSection (1);
+        proc->setParam (cw::subSplit, 1.0f);
+        pump (*proc, 0.3, t);
+        snap (ed, out.getChildFile ("04b-feedback.png"), scale);
+        ed.getMainPage().showSection (0);
+
+        // resize while audio runs: the spectrogram must keep drawing
+        ed.setSize (juce::roundToInt (CombwarpAudioProcessorEditor::kBaseWidth * 0.78f),
+                    juce::roundToInt (CombwarpAudioProcessorEditor::kBaseHeight * 0.78f));
+        proc->setParam (cw::subSplit, 1.0f);
+        pump (*proc, 2.0, t);
+        snap (ed, out.getChildFile ("05-resized-78.png"), 1.0f);
+        ed.setSize (CombwarpAudioProcessorEditor::kBaseWidth / 2, CombwarpAudioProcessorEditor::kBaseHeight / 2);
+        pump (*proc, 1.0, t);
+        ed.setSize (CombwarpAudioProcessorEditor::kBaseWidth, CombwarpAudioProcessorEditor::kBaseHeight);
+        pump (*proc, 0.4, t);
+        snap (ed, out.getChildFile ("06-resized-back.png"), 1.0f);
     }
     proc->releaseResources();
     return 0;

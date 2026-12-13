@@ -39,7 +39,7 @@ CombwarpAudioProcessorEditor::CombwarpAudioProcessorEditor (CombwarpAudioProcess
     setResizeLimits (kBaseWidth / 2, kBaseHeight / 2, kBaseWidth * 3, kBaseHeight * 3);
     if (auto* c = getConstrainer())
         c->setFixedAspectRatio ((double) kBaseWidth / (double) kBaseHeight);
-    const float scale = (float) s.getDoubleValue ("uiScale", 1.0);
+    const float scale = (float) s.getDoubleValue ("uiScale", kDefaultScale);
     setSize (juce::roundToInt (kBaseWidth * scale), juce::roundToInt (kBaseHeight * scale));
 
     startTimerHz (30);
@@ -94,8 +94,8 @@ void CombwarpAudioProcessorEditor::showSettings()
 {
     juce::PopupMenu m, size, palette, speed;
     const float cur = (float) getWidth() / (float) kBaseWidth;
-    const float scales[] = { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
-    for (int i = 0; i < 5; ++i)
+    const float scales[] = { 0.6f, 0.78f, 1.0f, 1.25f, 1.5f, 2.0f };
+    for (int i = 0; i < 6; ++i)
         size.addItem (100 + i, juce::String (juce::roundToInt (scales[i] * 100)) + "%", true, std::abs (cur - scales[i]) < 0.02f);
     const char* palettes[] = { "Ice", "Aurora", "Ember", "Mono" };
     for (int i = 0; i < 4; ++i)

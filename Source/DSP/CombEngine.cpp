@@ -91,6 +91,7 @@ void CombEngine::reset()
     for (auto* r : { &stretchRamp, &delayRamp, &fbDelayRamp, &fbGainRamp, &clipDriveRamp, &clipCeilRamp })
         r->primed = false;
     shiftPhase = 0.0;
+    rotPhase = 0.0;
 }
 
 void CombEngine::process (float* const* channels, int numChannels, int n, const CombSettings& s) noexcept

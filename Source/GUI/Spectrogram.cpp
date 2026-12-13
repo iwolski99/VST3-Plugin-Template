@@ -90,8 +90,20 @@ void Spectrogram::ensureImage()
     const int h = std::max (8, juce::roundToInt ((float) getHeight() * pixelScale));
     if (image.isValid() && image.getWidth() == w && image.getHeight() == h)
         return;
-    image = juce::Image (juce::Image::ARGB, w, h, true);
-    imageRow = 0;
+    juce::Image fresh (juce::Image::ARGB, w, h, true);
+    if (image.isValid())
+    {
+        // carry the visible history over (unrolled so the newest row is at the top)
+        juce::Graphics g (fresh);
+        const int oh = image.getHeight(), newest = (imageRow + 1) % oh, first = oh - newest;
+        const float rowH = (float) h / (float) oh;
+        g.drawImage (image, 0, 0, w, juce::roundToInt (rowH * (float) first), 0, newest, image.getWidth(), first);
+        if (newest > 0)
+            g.drawImage (image, 0, juce::roundToInt (rowH * (float) first), w, h - juce::roundToInt (rowH * (float) first),
+                         0, 0, image.getWidth(), newest);
+    }
+    image = fresh;
+    imageRow = h - 1;   // next row written goes at the bottom of the ring, i.e. "above" row 0
     rowSmooth.assign ((size_t) w, -120.0f);
     buildTables();
 }
@@ -229,11 +241,13 @@ void Spectrogram::analyseRow()
 
 void Spectrogram::paint (juce::Graphics& g)
 {
-    const float scale = (float) g.getInternalContext().getPhysicalPixelScaleFactor();
-    if (std::abs (scale - pixelScale) > 0.01f)
+    // Render at the real on-screen pixel density. Compare the CLAMPED value:
+    // comparing the raw one made every paint rebuild (and blank) the image
+    // whenever the editor was scaled below 100%.
+    const float wanted = juce::jlimit (0.5f, 4.0f, (float) g.getInternalContext().getPhysicalPixelScaleFactor());
+    if (std::abs (wanted - pixelScale) > 0.05f)
     {
-        pixelScale = juce::jlimit (1.0f, 4.0f, scale);
-        image = {};
+        pixelScale = wanted;
         ensureImage();
     }
 
@@ -264,6 +278,16 @@ void Spectrogram::paint (juce::Graphics& g)
     const float mx = r.getX() + std::max (2.0f, hzToX (st) * r.getWidth());
     g.setColour (juce::Colours::white.withAlpha (0.75f));
     g.fillRect (mx - 0.75f, r.getY(), 1.5f, r.getHeight() * 0.8f);
+
+    if (proc.param (subSplit)->getValue() > 0.5f)
+    {
+        const float sx = r.getX() + hzToX (proc.param (subFreq)->convertFrom0to1 (proc.param (subFreq)->getValue())) * r.getWidth();
+        g.setColour (juce::Colour (0xffffc46b).withAlpha (0.12f));
+        g.fillRect (r.withRight (sx));
+        g.setColour (juce::Colour (0xffffc46b).withAlpha (0.7f));
+        for (float y = r.getY(); y < r.getBottom(); y += 6.0f)
+            g.fillRect (sx - 0.5f, y, 1.0f, 3.0f);
+    }
 
     if (hoverX >= 0.0f)
     {
