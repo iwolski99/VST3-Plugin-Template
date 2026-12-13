@@ -1,21 +1,20 @@
 #pragma once
 
-#include "Params/ParameterLayout.h"
-#include "Core/ConfigStore.h"
-#include "Core/JobWorker.h"
-#include "Core/LibraryDatabase.h"
-#include "Core/PreviewEngine.h"
-#include "Core/BrowserModel.h"
-#include "Core/RiffEngine.h"
-#include "Core/ThumbnailCache.h"
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <optional>
+#include "Params/Params.h"
+#include "DSP/CombEngine.h"
+#include "DSP/FxModules.h"
+#include "DSP/Modulation.h"
+
+class PresetManager;
 
 //==============================================================================
-class FoundryAudioProcessor : public juce::AudioProcessor,
-                              public juce::ChangeBroadcaster
+class CombwarpAudioProcessor : public juce::AudioProcessor
 {
 public:
-    FoundryAudioProcessor();
-    ~FoundryAudioProcessor() override;
+    CombwarpAudioProcessor();
+    ~CombwarpAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -26,15 +25,11 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
 
-    const juce::String getName() const override { return "Foundry"; }
+    const juce::String getName() const override { return "Combwarp"; }
     bool acceptsMidi() const override  { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-
-    /** Foundry is a generator: it has no input and its output outlives any one
-        block (a previewed loop, the end of a slice), so report a tail. Hosts
-        use it to decide how long to keep a silent instrument running. */
-    double getTailLengthSeconds() const override;
+    double getTailLengthSeconds() const override { return 2.0; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -45,178 +40,91 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
+    //== shared with the editor ==============================================
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
-    foundry::ConfigStore&       getConfig()  noexcept { return config; }
-    foundry::LibraryDatabase&   getLibrary() noexcept { return library; }
-    foundry::PreviewEngine&     getPreview() noexcept { return preview; }
-    foundry::JobWorker&         getWorker()  noexcept { return worker; }
+    juce::RangedAudioParameter* param (int index) const noexcept { return params[(size_t) index]; }
 
-    foundry::DrumPattern&       getDrumPattern() noexcept { return drumPattern; }
-    foundry::SampleLock&        getLock (int row) noexcept { return locks[(size_t) juce::jlimit (0, 3, row)]; }
+    cw::ModMatrix mods;
 
-    foundry::DrumPattern&       getBassPattern() noexcept { return bassPattern; }
-    foundry::SampleLock&        getBassLock (int row) noexcept { return bassLocks[(size_t) juce::jlimit (0, 3, row)]; }
-    bool bassUsePattern = false;
+    /** Effective (modulated) normalised value of each parameter, for drawing. */
+    std::array<std::atomic<float>, cw::numParams> displayNorm {};
 
-    //== patterns ============================================================
-    /** Reads a .foundrypattern file, or the pattern saved next to a loop. */
-    bool loadPattern (const juce::File& file, foundry::PatternFile& out, juce::String& error) const;
-    static bool hasPattern (const juce::File& file);
+    /** LFO output 0..1 and playhead phase 0..1, for drawing. */
+    std::array<std::atomic<float>, cw::kNumLfos> lfoValue {}, lfoPhase {};
 
-    /** Saves into the pattern library (Patterns/Drums or Patterns/Bass). */
-    juce::File savePattern (const foundry::PatternFile& pattern, const juce::String& name, juce::String& error);
-    juce::Array<juce::File> listPatterns (foundry::PatternKind kind) const;
+    /** LFO curves. Edit on the message thread, then call lfoShapeChanged(). */
+    std::array<cw::LfoShape, cw::kNumLfos> lfoShapes;
+    void lfoShapeChanged (int lfo);
 
-    //== file management =====================================================
-    /** True for files Foundry made: batch output, rendered riffs, patterns.
-        Only these can be deleted from the browser - never your own samples. */
-    bool isManagedFile (const juce::File& f) const;
+    /** Module order on the FX page (values are 0 distort, 1 filter, 2 OTT, 3 EQ). */
+    std::array<std::atomic<int>, 4> fxOrder;
+    void setFxOrder (const std::array<int, 4>& order);
+    std::array<int, 4> getFxOrder() const;
 
-    /** Deletes managed files (with their sidecars) and unindexes them.
-        Returns how many were deleted; unmanaged paths are skipped. */
-    int deleteFiles (const juce::StringArray& paths, int& skipped);
+    juce::StringArray macroNames { "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
+    juce::String presetName { "Init" };
 
-    /** Moves Foundry-made files into `dir`, copies everything else (your own
-        samples are never moved), and indexes the results. */
-    int moveOrCopyFiles (const juce::StringArray& paths, const juce::File& dir, int& copied, juce::String& error);
+    /** Bumped whenever presets / state replace everything, so the editor refreshes. */
+    std::atomic<int> stateVersion { 0 };
 
-    bool addUserFolder (const juce::File& dir, juce::String& error);
-    void removeUserFolder (const juce::File& dir);
+    PresetManager& getPresets() noexcept { return *presets; }
 
-    double getHostBpm() const noexcept { return hostBpm.load(); }
-    double getSampleRate() const noexcept { return currentSr.load(); }
+    /** Output peak per channel since the editor last read it. */
+    std::array<std::atomic<float>, 2> outPeak {};
 
-    /** `preferencesOnly` merges just this instance's last-used values into the
-        config on disk (automatic saves); a full save also writes library
-        folders and is only for the Settings page. */
-    bool persistConfig (juce::String& error, bool preferencesOnly = false);
-    bool reopenDatabase (juce::String& error);
+    cw::dsp::Ott& getOtt() noexcept { return ott; }
 
-    bool previewItem (const foundry::LibraryItem& item, juce::String& error);
-    bool previewFile (const juce::File& file, bool loop, juce::String& error);
+    //== analyser tap ========================================================
+    static constexpr int kFifoSize = 1 << 16;
+    juce::AbstractFifo analyserFifo { kFifoSize };
+    std::vector<float> analyserBuffer = std::vector<float> ((size_t) kFifoSize);
+    std::atomic<double> currentSampleRate { 48000.0 };
 
-    /** Arms the most recently generated loop so the transport always has
-        something to play once a batch finishes. */
-    bool loadNewestGenerated (juce::String& error);
+    //== state helpers =======================================================
+    /** Everything (parameters + modulation + LFO curves + names) as a tree. */
+    juce::ValueTree captureState() const;
+    void restoreState (const juce::ValueTree&);
+    /** Parameters to defaults, modulation cleared, sine LFOs. */
+    void resetToInit();
 
-    /** SYNC: the riff plays along with the host transport, locked to its bar. */
-    bool getFollowTransport() const noexcept { return riff.getFollowHost(); }
-    void setFollowTransport (bool shouldFollow);
+    /** Sets a parameter from its real-world value (message thread). */
+    void setParam (int index, float value);
 
-    //== Riff Maker ===========================================================
-    const foundry::RiffSketch& getSketch() const noexcept { return sketch; }
-
-    /** Replaces the riff. `recordUndo` adds an undo step; continuous gestures
-        (dragging a slice's start) pass false while dragging and call
-        recordUndoFrom() with the state they started from when they end. */
-    void setSketch (const foundry::RiffSketch& next, bool recordUndo);
-    void recordUndoFrom (const foundry::RiffSketch& before);
-    bool undo();
-    bool redo();
-    bool canUndo() const noexcept { return ! undoStack.empty(); }
-    bool canRedo() const noexcept { return ! redoStack.empty(); }
-
-    /** Turns a slot into silence (the Delete key). If an earlier sample was
-        still ringing into it, that sample is shortened so the slot really is
-        silent. Its lock stays, so a locked silence survives the dice. */
-    void silenceSlot (int slot);
-
-    /** Drops a sample into a slot (start offset resets; length, gain and lock stay). */
-    bool assignSample (int slot, const juce::File& file, juce::String& error);
-
-    /** Fills every unlocked slot with a random sample from `pool`. */
-    bool rollDice (const std::vector<foundry::LibraryItem>& pool, juce::String& message);
-
-    /** Renders the riff as one seamless loop into the Riffs folder (with an
-        editable .foundryriff next to it) and indexes it. If nothing changed
-        since the last render the existing file is returned and `reused` set. */
-    juce::File renderRiff (juce::String& error, bool& reused);
-
-    /** Opens a rendered riff (its WAV or its .foundryriff) back in the editor. */
-    bool openRiff (const juce::File& file, juce::String& error);
-    static bool isEditableRiff (const juce::File& file);
-
-    /** Tempo the riff plays at: the host's when it reports one, else riffBpm. */
-    double getRiffBpm() const noexcept;
-    void   setStandaloneBpm (double bpm);
-    double getStandaloneBpm() const noexcept { return standaloneBpm.load(); }
-    bool   hostProvidesTempo() const noexcept { return hostBpm.load() > 20.0; }
-
-    juce::StringArray getSketchProblems() const;
-
-    foundry::RiffEngine&     getRiff()       noexcept { return riff; }
-    foundry::SampleCache&    getSamples()    noexcept { return samples; }
-    foundry::ThumbnailCache& getThumbnails() noexcept { return thumbnails; }
-    foundry::BrowserModel&   getBrowser()    noexcept { return browser; }
-
-    /** Fires (on the message thread) whenever the riff changes for any reason. */
-    juce::ChangeBroadcaster sketchChanged;
-
-    juce::String startLibraryScan();
-    juce::String startDrumGenerate();
-    juce::String startBassGenerate (int sourceCount, foundry::Variation variation);
-    juce::String startSpliceGenerate (const std::vector<juce::File>& sources,
-                                      const juce::String& parentIds,
-                                      int parentDepth,
-                                      foundry::SliceRes slice,
-                                      foundry::SpliceMode mode,
-                                      foundry::Variation variation,
-                                      int quantity, int bars);
-
-    foundry::Genre getUiGenre() const noexcept { return uiGenre; }
-    void setUiGenre (foundry::Genre g);
-
-    int getUiBars() const noexcept { return uiBars; }
-    void setUiBars (int bars);
-
-    int getUiQuantity() const noexcept { return uiQuantity; }
-    void setUiQuantity (int q);
-
-    bool renderFull = true;
-    bool renderStems = true;
+    /** Used by tests: drives the processor with a host-like transport. */
+    struct TestTransport { bool playing = false; double bpm = 120.0; double ppq = 0.0; };
+    std::optional<TestTransport> testTransport;
 
 private:
+    float effective (int index) const noexcept;   // de-normalised, modulated
+    float effectiveNorm (int index) const noexcept { return modNorm[(size_t) index]; }
+    void updateModulation (int numSamples, double bpm, bool playing, double ppq);
+    void runFx (float* const* ch, int numCh, int n);
+
     juce::AudioProcessorValueTreeState apvts;
-    pt::ParamPtrs params;
+    std::array<juce::RangedAudioParameter*, cw::numParams> params {};
+    std::array<float, cw::numParams> modNorm {};
 
-    foundry::ConfigStore config;
-    foundry::LibraryDatabase library;
-    foundry::PreviewEngine preview;
-    foundry::JobWorker worker;
+    std::array<cw::LfoTable, cw::kNumLfos> lfoTables;
+    std::array<double, cw::kNumLfos> lfoPhaseAcc {};
+    std::array<float, cw::kNumLfos> lfoSmoothed {};
+    std::array<float, cw::numModSources> sourceValues {};
 
-    void rebuildRiff();
-    void relinkMissingSamples (foundry::RiffSketch& s) const;
+    cw::dsp::CombEngine comb;
+    cw::dsp::Distortion dist;
+    cw::dsp::MultiFilter filter;
+    cw::dsp::Ott ott;
+    cw::dsp::TwoBandEq eq;
 
-    foundry::SampleCache samples;
-    foundry::RiffEngine riff;
-    foundry::ThumbnailCache thumbnails { library };
-    foundry::BrowserModel browser { config, library };
+    juce::AudioBuffer<float> dryBuffer, wetBuffer;
+    std::array<cw::dsp::OnePole, 2> dcBlock;
+    cw::dsp::Ramp wetGainR, mixR, outR, bypassR;
 
-    foundry::RiffSketch sketch;
-    std::vector<foundry::RiffSketch> undoStack, redoStack;
-    juce::StringArray sketchProblems;
-    mutable juce::CriticalSection sketchLock;   // prepareToPlay may run off the message thread
-    std::atomic<double> standaloneBpm { 140.0 };
-    juce::String lastRenderKey;
-    juce::File lastRenderFile;
+    bool wasPlaying = false;
+    bool retriggerPending = false;
+    double fs = 48000.0;
+    int maxBlock = 512;
 
-    void migrateLegacyPatterns();
+    std::unique_ptr<PresetManager> presets;
 
-    foundry::DrumPattern drumPattern;
-    foundry::DrumPattern bassPattern;
-    std::array<foundry::SampleLock, 4> bassLocks {};
-    foundry::SampleLock locks[4];
-    foundry::Genre uiGenre = foundry::Genre::Riddim;
-    int uiBars = 2;
-    int uiQuantity = 10;
-
-    std::atomic<double> hostBpm { 0.0 };
-    std::atomic<double> currentSr { 48000.0 };
-
-    int  heldNotes = 0;
-    bool riffPrepared = false;
-
-    juce::SmoothedValue<float> smoothedPreviewGain;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FoundryAudioProcessor)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CombwarpAudioProcessor)
 };

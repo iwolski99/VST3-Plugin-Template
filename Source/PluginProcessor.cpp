@@ -1,995 +1,491 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include "Core/LibraryScan.h"
+#include "Presets/PresetManager.h"
+
+using namespace cw;
+
+namespace
+{
+    constexpr int kSubBlock = 32;
+}
 
 //==============================================================================
-FoundryAudioProcessor::FoundryAudioProcessor()
+CombwarpAudioProcessor::CombwarpAudioProcessor()
     : AudioProcessor (BusesProperties()
-                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "PARAMETERS", pt::createParameterLayout())
+                          .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMS", createLayout())
 {
-    params.bind (apvts);
-
-    juce::String err;
-    config.load (foundry::defaultConfigFile(), err);
-
-    uiGenre = config.get().defaultGenre;
-    uiBars = config.get().defaultBars;
-    uiQuantity = config.get().defaultQuantity;
-    renderFull = true;
-    renderStems = true;
-
-    if (config.get().savedDrumPatternJson.isNotEmpty())
-        drumPattern = foundry::DrumPattern::fromJson (config.get().savedDrumPatternJson, uiBars);
-    else
-        drumPattern = foundry::defaultDrumPattern (uiGenre, uiBars);
-
-    // A starter bass groove for the pattern grid: A on the one, answered by B.
-    bassPattern.setBars (uiBars);
-    bassPattern.clear();
-    for (int bar = 0; bar < uiBars; ++bar)
-        for (auto [row, step] : { std::pair<int, int> { 0, 0 }, { 0, 3 }, { 1, 6 }, { 1, 8 }, { 0, 12 } })
-            bassPattern.setStep (row, bar * foundry::kStepsPerBar + step, true);
-    // Seed the player from the stored preference. Calling setValueNotifyingHost
-    // from a constructor pushes a parameter change at a host that has not
-    // finished instantiating us yet, which some hosts do not survive.
-    preview.setVolume (juce::jlimit (0.0f, 1.0f, config.get().previewVolume));
-    riff.setVolume (juce::jlimit (0.0f, 1.0f, config.get().previewVolume));
-    riff.setFollowHost (config.get().followTransport);
-    standaloneBpm.store (juce::jlimit (40.0, 300.0, config.get().customBpm));
-
-    reopenDatabase (err);
-    migrateLegacyPatterns();
-}
-
-FoundryAudioProcessor::~FoundryAudioProcessor()
-{
-    worker.requestCancel();
-    worker.stopThread (12000);
-
-    if (params.previewVolume != nullptr)
-        config.get().previewVolume = params.previewVolume->load() * 0.01f;
-
-    juce::String err;
-    persistConfig (err, true);
-    library.close();
-}
-
-bool FoundryAudioProcessor::persistConfig (juce::String& error, bool preferencesOnly)
-{
-    config.get().defaultGenre = uiGenre;
-    config.get().defaultBars = uiBars;
-    config.get().defaultQuantity = uiQuantity;
-    config.get().savedDrumPatternJson = drumPattern.toJson();
-
-    if (params.previewVolume != nullptr)
-        config.get().previewVolume = juce::jlimit (0.0f, 1.0f, params.previewVolume->load() * 0.01f);
-
-    config.get().followTransport = riff.getFollowHost();
-
-    return preferencesOnly ? config.savePreferences (foundry::defaultConfigFile(), error)
-                           : config.save (foundry::defaultConfigFile(), error);
-}
-
-bool FoundryAudioProcessor::reopenDatabase (juce::String& error)
-{
-    library.close();
-    return library.open (config.databaseFile(), error);
-}
-
-void FoundryAudioProcessor::setUiGenre (foundry::Genre g)
-{
-    uiGenre = g;
-    if (config.get().tempoMode == foundry::TempoMode::GenreDefault)
-        config.get().customBpm = foundry::genreDefaultBpm (g);
-}
-
-void FoundryAudioProcessor::setUiBars (int bars)
-{
-    uiBars = juce::jlimit (1, 4, bars);
-    drumPattern.setBars (uiBars);
-    bassPattern.setBars (uiBars);
-}
-
-void FoundryAudioProcessor::setUiQuantity (int q)
-{
-    uiQuantity = juce::jlimit (foundry::kMinQuantity, foundry::kMaxQuantity, q);
-}
-
-bool FoundryAudioProcessor::previewItem (const foundry::LibraryItem& item, juce::String& error)
-{
-    const bool loop = foundry::isGeneratedCategory (item.category) || item.fileType == "loop";
-    return previewFile (juce::File (item.path), loop, error);
-}
-
-bool FoundryAudioProcessor::previewFile (const juce::File& file, bool loop, juce::String& error)
-{
-    return preview.loadAndPlay (file, loop, error);
-}
-
-bool FoundryAudioProcessor::loadNewestGenerated (juce::String& error)
-{
-    const foundry::Category cats[] = { foundry::drumLoopCategory (uiGenre),
-                                       foundry::Category::BassLoopsSpliced,
-                                       foundry::Category::BassLoopsBase };
-
-    foundry::LibraryItem newest;
-    bool found = false;
-
-    for (auto cat : cats)
+    auto& all = getParameters();
+    jassert (all.size() == numParams);
+    for (int i = 0; i < numParams; ++i)
     {
-        for (const auto& it : library.query (cat, {}, foundry::SortMode::Newest, false))
-        {
-            if (! juce::File (it.path).existsAsFile())
-                continue;
-
-            if (! found || it.dateCreated > newest.dateCreated)
-            {
-                newest = it;
-                found = true;
-            }
-            break; // the query is already newest-first
-        }
+        params[(size_t) i] = dynamic_cast<juce::RangedAudioParameter*> (all[i]);
+        jassert (params[(size_t) i] != nullptr && params[(size_t) i]->getParameterID() == paramID (i));
+        modNorm[(size_t) i] = params[(size_t) i]->getValue();
+        displayNorm[(size_t) i] = modNorm[(size_t) i];
     }
 
-    if (! found)
+    const int defaultOrder[4] = { 1, 0, 2, 3 };
+    for (int i = 0; i < 4; ++i)
+        fxOrder[(size_t) i] = defaultOrder[i];
+
+    for (int l = 0; l < kNumLfos; ++l)
     {
-        error = "No generated loops in the library yet.";
-        return false;
+        lfoShapes[(size_t) l] = LfoShape::preset (0);
+        lfoShapeChanged (l);
     }
 
-    // Arm it without starting: the user decides when to hit PLAY.
-    return preview.load (juce::File (newest.path), true, error);
+    presets = std::make_unique<PresetManager> (*this);
 }
 
-void FoundryAudioProcessor::setFollowTransport (bool shouldFollow)
-{
-    riff.setFollowHost (shouldFollow);
-    config.get().followTransport = shouldFollow;
-}
+CombwarpAudioProcessor::~CombwarpAudioProcessor() = default;
 
 //==============================================================================
-// Patterns
-
-void FoundryAudioProcessor::migrateLegacyPatterns()
+bool CombwarpAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    // Older versions kept saved drum patterns inside config.json. They now
-    // live as files in the pattern library, where the browser can show them.
-    const auto& names = config.get().customPatternNames;
-    const auto& jsons = config.get().customPatternJson;
-    for (int i = 0; i < juce::jmin (names.size(), jsons.size()); ++i)
-    {
-        auto f = config.patternDir (false).getChildFile (foundry::legalStem (names[i]) + foundry::kPatternExtension);
-        if (f.existsAsFile())
-            continue;
-        foundry::PatternFile pf;
-        pf.kind = foundry::PatternKind::Drums;
-        pf.grid = foundry::DrumPattern::fromJson (jsons[i], uiBars);
-        pf.save (f);
-    }
-}
-
-bool FoundryAudioProcessor::hasPattern (const juce::File& file)
-{
-    return file.hasFileExtension (foundry::kPatternExtension)
-        || foundry::patternSidecarFor (file).existsAsFile();
-}
-
-bool FoundryAudioProcessor::loadPattern (const juce::File& file, foundry::PatternFile& out, juce::String& error) const
-{
-    const auto f = file.hasFileExtension (foundry::kPatternExtension) ? file : foundry::patternSidecarFor (file);
-    if (! f.existsAsFile())
-    {
-        error = file.getFileName() + " has no pattern saved with it (loops generated by this version of Foundry do).";
-        return false;
-    }
-    if (! foundry::PatternFile::load (f, out))
-    {
-        error = "Could not read " + f.getFileName();
-        return false;
-    }
-    return true;
-}
-
-juce::File FoundryAudioProcessor::savePattern (const foundry::PatternFile& pattern, const juce::String& name,
-                                               juce::String& error)
-{
-    const auto dir = config.patternDir (pattern.kind == foundry::PatternKind::Bass);
-    const auto stem = foundry::legalStem (name.trim().isNotEmpty() ? name.trim() : juce::String ("Pattern"));
-    auto file = dir.getChildFile (stem + foundry::kPatternExtension);
-    if (file.existsAsFile())
-        file = dir.getNonexistentChildFile (stem, foundry::kPatternExtension, false);
-
-    if (! pattern.save (file))
-    {
-        error = "Could not write " + file.getFullPathName();
-        return {};
-    }
-    return file;
-}
-
-juce::Array<juce::File> FoundryAudioProcessor::listPatterns (foundry::PatternKind kind) const
-{
-    auto files = config.patternDir (kind == foundry::PatternKind::Bass)
-                     .findChildFiles (juce::File::findFiles, true, juce::String ("*") + foundry::kPatternExtension);
-    files.sort();
-    return files;
-}
-
-//==============================================================================
-// File management
-
-bool FoundryAudioProcessor::isManagedFile (const juce::File& f) const
-{
-    for (const auto& dir : { config.generatedDrumsRoot(), config.generatedBassRoot(),
-                             config.riffDir(), config.patternsRoot() })
-        if (dir.getFullPathName().isNotEmpty() && f.isAChildOf (dir))
-            return true;
-    return false;
-}
-
-int FoundryAudioProcessor::deleteFiles (const juce::StringArray& paths, int& skipped)
-{
-    int deleted = 0;
-    skipped = 0;
-    juce::String err;
-
-    for (const auto& p : paths)
-    {
-        const juce::File f (p);
-        if (! isManagedFile (f))
-        {
-            ++skipped;
-            continue;
-        }
-
-        if (f.existsAsFile() && ! f.deleteFile())
-            continue;
-
-        if (! f.hasFileExtension (foundry::kPatternExtension))
-        {
-            foundry::patternSidecarFor (f).deleteFile();
-            foundry::riffSidecarFor (f).deleteFile();
-        }
-
-        library.removeByPath (p, err);
-        thumbnails.forget (p);
-        ++deleted;
-    }
-
-    return deleted;
-}
-
-int FoundryAudioProcessor::moveOrCopyFiles (const juce::StringArray& paths, const juce::File& dir,
-                                            int& copied, juce::String& error)
-{
-    copied = 0;
-    if (! dir.isDirectory())
-    {
-        error = "That folder doesn't exist on disk.";
-        return 0;
-    }
-
-    int done = 0;
-    for (const auto& p : paths)
-    {
-        const juce::File src (p);
-        if (! src.existsAsFile() || src.getParentDirectory() == dir)
-            continue;
-
-        const auto target = dir.getNonexistentChildFile (src.getFileNameWithoutExtension(), src.getFileExtension(), false);
-
-        // Foundry's own output moves (so culling a batch keeps the keepers);
-        // your own samples are only ever copied.
-        const bool move = isManagedFile (src);
-        if (! (move ? src.moveFileTo (target) : src.copyFileTo (target)))
-        {
-            error = "Could not " + juce::String (move ? "move " : "copy ") + src.getFileName();
-            continue;
-        }
-
-        for (auto sidecar : { foundry::patternSidecarFor (src), foundry::riffSidecarFor (src) })
-        {
-            if (sidecar == src || ! sidecar.existsAsFile())
-                continue;
-            const auto dest = target.withFileExtension (sidecar.getFileExtension());
-            move ? sidecar.moveFileTo (dest) : sidecar.copyFileTo (dest);
-        }
-
-        if (foundry::isSupportedAudioFile (src))
-        {
-            foundry::LibraryItem it;
-            if (auto existing = library.findByPath (p))
-                it = *existing;
-            else
-            {
-                it.fileType = "oneshot";
-                it.generationType = "source";
-                it.dateCreated = juce::Time::currentTimeMillis();
-            }
-            it.path = target.getFullPathName();
-            it.filename = target.getFileName();
-            it.dateIndexed = juce::Time::currentTimeMillis();
-            it.existsOnDisk = true;
-
-            juce::String err;
-            if (move)
-            {
-                library.removeByPath (p, err);
-                thumbnails.forget (p);
-            }
-            library.upsert (it, err);
-        }
-
-        ++done;
-        if (! move)
-            ++copied;
-    }
-
-    return done;
-}
-
-bool FoundryAudioProcessor::addUserFolder (const juce::File& dir, juce::String& error)
-{
-    if (! dir.isDirectory())
-    {
-        error = "Choose a folder that exists.";
-        return false;
-    }
-
-    config.get().userFolders.addIfNotAlreadyThere (dir.getFullPathName());
-    persistConfig (error);
-    error.clear();
-
-    const auto scanErr = startLibraryScan();
-    if (scanErr.isNotEmpty())
-        error = "Folder added. " + scanErr + " Press RESCAN when it's done to index it.";
-    return true;
-}
-
-void FoundryAudioProcessor::removeUserFolder (const juce::File& dir)
-{
-    config.get().userFolders.removeString (dir.getFullPathName());
-    juce::String err;
-    persistConfig (err);
-
-    // Drop its files from the index unless another library folder covers them.
-    for (int i = 0; i < foundry::kNumFolderRoles; ++i)
-    {
-        const auto roleDir = config.folder ((foundry::FolderRole) i);
-        if (roleDir.isDirectory() && (dir == roleDir || dir.isAChildOf (roleDir)))
-            return;
-    }
-    for (const auto& it : library.queryUnderFolder (dir.getFullPathName(), {}, 0))
-        library.removeByPath (it.path, err);
-}
-
-//==============================================================================
-// Riff Maker
-void FoundryAudioProcessor::rebuildRiff()
-{
-    foundry::RiffSketch copy;
-    {
-        const juce::ScopedLock sl (sketchLock);
-        copy = sketch;
-    }
-
-    juce::StringArray problems;
-    riff.publish (foundry::buildRiffSnapshot (copy, samples, currentSr.load(), &problems));
-
-    const juce::ScopedLock sl (sketchLock);
-    sketchProblems = problems;
-}
-
-juce::StringArray FoundryAudioProcessor::getSketchProblems() const
-{
-    const juce::ScopedLock sl (sketchLock);
-    return sketchProblems;
-}
-
-void FoundryAudioProcessor::setSketch (const foundry::RiffSketch& next, bool recordUndo)
-{
-    {
-        const juce::ScopedLock sl (sketchLock);
-        if (recordUndo && next != sketch)
-        {
-            undoStack.push_back (sketch);
-            if (undoStack.size() > 200)
-                undoStack.erase (undoStack.begin());
-            redoStack.clear();
-        }
-        sketch = next;
-    }
-
-    rebuildRiff();
-    sketchChanged.sendChangeMessage();
-}
-
-void FoundryAudioProcessor::recordUndoFrom (const foundry::RiffSketch& before)
-{
-    const juce::ScopedLock sl (sketchLock);
-    if (before == sketch)
-        return;
-    undoStack.push_back (before);
-    if (undoStack.size() > 200)
-        undoStack.erase (undoStack.begin());
-    redoStack.clear();
-}
-
-bool FoundryAudioProcessor::undo()
-{
-    foundry::RiffSketch target;
-    {
-        const juce::ScopedLock sl (sketchLock);
-        if (undoStack.empty())
-            return false;
-        redoStack.push_back (sketch);
-        target = undoStack.back();
-        undoStack.pop_back();
-    }
-    setSketch (target, false);
-    return true;
-}
-
-bool FoundryAudioProcessor::redo()
-{
-    foundry::RiffSketch target;
-    {
-        const juce::ScopedLock sl (sketchLock);
-        if (redoStack.empty())
-            return false;
-        undoStack.push_back (sketch);
-        target = redoStack.back();
-        redoStack.pop_back();
-    }
-    setSketch (target, false);
-    return true;
-}
-
-void FoundryAudioProcessor::silenceSlot (int slot)
-{
-    if (slot < 0 || slot >= foundry::kRiffSlots)
-        return;
-
-    auto next = getSketch();
-
-    // Cut a long slice that would otherwise sustain through this slot.
-    if (const int holder = next.heldBy (slot); holder >= 0)
-        next.slots[(size_t) holder].lengthSteps = (slot - holder) * next.gridSteps;
-
-    auto& s = next.slots[(size_t) slot];
-    s.path.clear();
-    s.offsetSeconds = 0.0;
-    s.gain = 1.0f;
-
-    setSketch (next, true);
-}
-
-bool FoundryAudioProcessor::assignSample (int slot, const juce::File& file, juce::String& error)
-{
-    if (slot < 0 || slot >= foundry::kRiffSlots)
-        return false;
-
-    if (! foundry::isSupportedAudioFile (file))
-    {
-        error = "Foundry can load WAV, AIFF, FLAC or Ogg files: " + file.getFileName();
-        return false;
-    }
-
-    // Decode now so a broken file is reported on drop rather than playing silence.
-    if (samples.get (file, error) == nullptr)
-        return false;
-
-    auto next = getSketch();
-    auto& s = next.slots[(size_t) slot];
-    s.path = file.getFullPathName();
-    s.offsetSeconds = 0.0;
-    setSketch (next, true);
-    return true;
-}
-
-bool FoundryAudioProcessor::rollDice (const std::vector<foundry::LibraryItem>& pool, juce::String& message)
-{
-    std::vector<juce::String> paths;
-    for (const auto& it : pool)
-        if (it.existsOnDisk && foundry::isSupportedAudioFile (juce::File (it.path)))
-            paths.push_back (it.path);
-
-    if (paths.empty())
-    {
-        message = "Nothing to roll from here - open a folder with samples in the browser first.";
-        return false;
-    }
-
-    auto next = getSketch();
-    int unlocked = 0;
-    for (const auto& s : next.slots)
-        if (! s.locked)
-            ++unlocked;
-
-    if (unlocked == 0)
-    {
-        message = "Every slot is locked - unlock a slot to let the dice change it.";
-        return false;
-    }
-
-    static std::atomic<juce::int64> salt { 0 };
-    const auto seed = juce::Time::currentTimeMillis() ^ (++salt * (juce::int64) 0x9E3779B97F4A7C15LL);
-    juce::Random rng (seed);
-
-    for (auto& s : next.slots)
-    {
-        if (s.locked)
-            continue;
-
-        // A few tries in case the index points at files that have since gone.
-        for (int attempt = 0; attempt < 8; ++attempt)
-        {
-            const auto& candidate = paths[(size_t) rng.nextInt ((int) paths.size())];
-            if (juce::File (candidate).existsAsFile())
-            {
-                s.path = candidate;
-                s.offsetSeconds = 0.0;
-                break;
-            }
-        }
-    }
-
-    next.lastSeed = seed;
-    setSketch (next, true);
-    message = "Rolled " + juce::String (unlocked) + (unlocked == 1 ? " slot" : " slots")
-            + " from " + juce::String ((int) paths.size()) + " samples.";
-    return true;
-}
-
-double FoundryAudioProcessor::getRiffBpm() const noexcept
-{
-    const auto host = hostBpm.load();
-    return host > 20.0 && host < 1000.0 ? host : standaloneBpm.load();
-}
-
-void FoundryAudioProcessor::setStandaloneBpm (double bpm)
-{
-    standaloneBpm.store (juce::jlimit (40.0, 300.0, bpm));
-    config.get().customBpm = standaloneBpm.load();
-}
-
-bool FoundryAudioProcessor::isEditableRiff (const juce::File& file)
-{
-    return file.hasFileExtension (foundry::kRiffSidecarExtension)
-        || foundry::riffSidecarFor (file).existsAsFile();
-}
-
-void FoundryAudioProcessor::relinkMissingSamples (foundry::RiffSketch& s) const
-{
-    // Moving a sample folder shouldn't break every riff that used it: look
-    // the file up by name in the library index.
-    for (auto& slot : s.slots)
-    {
-        if (slot.isEmpty() || juce::File (slot.path).existsAsFile())
-            continue;
-        if (auto found = library.findByFilename (juce::File (slot.path).getFileName()))
-            if (juce::File (found->path).existsAsFile())
-                slot.path = found->path;
-    }
-}
-
-bool FoundryAudioProcessor::openRiff (const juce::File& file, juce::String& error)
-{
-    const auto sidecar = file.hasFileExtension (foundry::kRiffSidecarExtension)
-                             ? file : foundry::riffSidecarFor (file);
-    if (! sidecar.existsAsFile())
-    {
-        error = file.getFileName() + " has no saved riff to open (only riffs rendered by Foundry do).";
-        return false;
-    }
-
-    foundry::RiffSketch loaded;
-    if (! foundry::RiffSketch::fromJson (sidecar.loadFileAsString(), loaded))
-    {
-        error = "Could not read " + sidecar.getFileName();
-        return false;
-    }
-
-    relinkMissingSamples (loaded);
-    setSketch (loaded, true);
-    return true;
-}
-
-juce::File FoundryAudioProcessor::renderRiff (juce::String& error, bool& reused)
-{
-    reused = false;
-    const auto current = getSketch();
-
-    if (current.isEmpty())
-    {
-        error = "The riff is empty - drop samples into the slots first.";
-        return {};
-    }
-
-    const double bpm = getRiffBpm();
-    const double sr = config.resolveRenderSampleRate (currentSr.load());
-    const auto key = current.toJson() + "|" + juce::String (bpm, 3) + "|" + juce::String (sr, 0);
-
-    if (key == lastRenderKey && lastRenderFile.existsAsFile())
-    {
-        reused = true;
-        return lastRenderFile;
-    }
-
-    juce::StringArray problems;
-    auto audio = foundry::RiffEngine::renderLoop (current, samples, bpm, sr, &problems);
-    if (config.get().renderProtection)
-        foundry::AudioIO::protectPeaks (audio);
-
-    const auto dir = config.riffDir();
-    const int seq = library.isOpen() ? library.nextSequence ("Riff_") : 1;
-    const auto stem = "Riff_" + juce::String (seq).paddedLeft ('0', 4)
-                    + "_" + juce::String (juce::roundToInt (bpm)) + "BPM";
-    auto file = foundry::AudioIO::uniqueWavPath (dir, stem);
-
-    foundry::AudioIO io;
-    if (! io.writeWav (file, audio, sr, 24, error))
-        return {};
-
-    foundry::riffSidecarFor (file).replaceWithText (current.toJson());
-
-    foundry::LibraryItem it;
-    it.filename = file.getFileName();
-    it.path = file.getFullPathName();
-    it.fileType = "loop";
-    it.category = foundry::Category::Riff;
-    it.bpm = bpm;
-    it.bars = juce::jmax (1, juce::roundToInt (std::ceil (current.lengthBeats() / 4.0)));
-    it.dateCreated = juce::Time::currentTimeMillis();
-    it.dateIndexed = it.dateCreated;
-    it.generationType = "riff";
-    it.generationSeed = current.lastSeed;
-    it.patternId = "grid " + foundry::stepsName (current.gridSteps);
-    it.engine = "riffmaker";
-    juce::String dbErr;
-    library.upsert (it, dbErr);
-
-    if (! problems.isEmpty())
-        error = "Rendered, but these samples were missing and played as rests: " + problems.joinIntoString (", ");
-
-    lastRenderKey = key;
-    lastRenderFile = file;
-    return file;
-}
-
-juce::String FoundryAudioProcessor::startLibraryScan()
-{
-    if (worker.isBusy())
-        return "A job is already running.";
-
-    if (! worker.startScan (config, library))
-        return "Could not start library scan.";
-
-    sendChangeMessage();
-    return {};
-}
-
-juce::String FoundryAudioProcessor::startDrumGenerate()
-{
-    if (worker.isBusy())
-        return "A job is already running.";
-
-    foundry::DrumRequest req;
-    req.genre = uiGenre;
-    req.bpm = config.resolveBpm (uiGenre, hostBpm.load());
-    req.bars = uiBars;
-    req.quantity = uiQuantity;
-    req.renderFull = renderFull;
-    req.renderStems = renderStems;
-    req.protectPeaks = config.get().renderProtection;
-    req.sampleRate = config.resolveRenderSampleRate (currentSr.load());
-    req.bitDepth = 24;
-    req.pattern = drumPattern;
-    req.pattern.setBars (uiBars);
-    req.kick = locks[0];
-    req.clap = locks[1];
-    req.hat  = locks[2];
-    req.ride = locks[3];
-    req.outputDir = config.generatedDrumDir (uiGenre);
-
-    if (! worker.startDrums (config, library, std::move (req)))
-        return "Could not start drum generation.";
-
-    sendChangeMessage();
-    return {};
-}
-
-juce::String FoundryAudioProcessor::startBassGenerate (int sourceCount, foundry::Variation variation)
-{
-    if (worker.isBusy())
-        return "A job is already running.";
-
-    foundry::BassRequest req;
-    req.genre = uiGenre;
-    req.bpm = config.resolveBpm (uiGenre, hostBpm.load());
-    req.bars = uiBars;
-    req.quantity = uiQuantity;
-    req.sourceCount = juce::jlimit (2, 4, sourceCount);
-    req.variation = variation;
-    req.usePattern = bassUsePattern;
-    req.pattern = bassPattern;
-    req.pattern.setBars (uiBars);
-    req.locks = bassLocks;
-    req.protectPeaks = config.get().renderProtection;
-    req.sampleRate = config.resolveRenderSampleRate (currentSr.load());
-    req.bitDepth = 24;
-    req.outputDir = config.generatedBassDir (false);
-
-    auto shots = library.queryByRole (foundry::FolderRole::Bass, {});
-    if (! worker.startBass (config, library, std::move (req), shots))
-        return "Could not start bass generation.";
-
-    sendChangeMessage();
-    return {};
-}
-
-juce::String FoundryAudioProcessor::startSpliceGenerate (const std::vector<juce::File>& sources,
-                                                         const juce::String& parentIds,
-                                                         int parentDepth,
-                                                         foundry::SliceRes slice,
-                                                         foundry::SpliceMode mode,
-                                                         foundry::Variation variation,
-                                                         int quantity, int bars)
-{
-    if (worker.isBusy())
-        return "A job is already running.";
-
-    foundry::SpliceRequest req;
-    req.genre = uiGenre;
-    req.bpm = config.resolveBpm (uiGenre, hostBpm.load());
-    req.bars = juce::jlimit (1, 4, bars);
-    req.quantity = juce::jlimit (foundry::kMinQuantity, foundry::kMaxQuantity, quantity);
-    req.slice = slice;
-    req.mode = mode;
-    req.variation = variation;
-    req.protectPeaks = config.get().renderProtection;
-    req.sampleRate = config.resolveRenderSampleRate (currentSr.load());
-    req.bitDepth = 24;
-    req.outputDir = config.generatedBassDir (true);
-    req.sources = sources;
-    req.parentIds = parentIds;
-    req.parentDepth = parentDepth;
-
-    if (! worker.startSplice (config, library, std::move (req)))
-        return "Could not start riff splicer.";
-
-    sendChangeMessage();
-    return {};
-}
-
-//==============================================================================
-bool FoundryAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
-{
-    const auto mono = juce::AudioChannelSet::mono();
-    const auto stereo = juce::AudioChannelSet::stereo();
     const auto out = layouts.getMainOutputChannelSet();
-
-    if (out != mono && out != stereo)
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
         return false;
-
-    // A generator takes no audio in; refuse any layout that hands us one.
-    return layouts.getMainInputChannelSet() == juce::AudioChannelSet::disabled();
+    return layouts.getMainInputChannelSet() == out;
 }
 
-double FoundryAudioProcessor::getTailLengthSeconds() const
+void CombwarpAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    return juce::jmax (0.05, preview.clipLengthSeconds());
+    fs = sampleRate;
+    currentSampleRate = sampleRate;
+    maxBlock = std::max (1, samplesPerBlock);
+
+    comb.prepare (fs, kSubBlock);
+    dist.prepare (fs);
+    filter.prepare (fs);
+    ott.prepare (fs, kSubBlock);
+    eq.prepare (fs);
+
+    dryBuffer.setSize (2, maxBlock, false, true, true);
+    wetBuffer.setSize (2, maxBlock, false, true, true);
+    for (auto& d : dcBlock) { d.setCutoff (6.0, fs); d.reset(); }
+    for (auto* r : { &wetGainR, &mixR, &outR, &bypassR }) r->primed = false;
+    lfoSmoothed.fill (0.0f);
+    wasPlaying = false;
 }
 
-void FoundryAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+void CombwarpAudioProcessor::releaseResources() {}
+
+//==============================================================================
+float CombwarpAudioProcessor::effective (int index) const noexcept
 {
-    const bool rateChanged = std::abs (currentSr.load() - sampleRate) > 0.5;
-    currentSr.store (sampleRate);
-
-    // Note tracking does not survive a stop/start, otherwise a note-on the
-    // host never matched with a note-off leaves the riff running.
-    heldNotes = 0;
-
-    preview.prepare (sampleRate, samplesPerBlock);
-    riff.prepare (sampleRate);
-
-    // Slot samples are resampled to the playback rate; a new rate needs a new
-    // snapshot or the riff would play back transposed.
-    if (rateChanged || ! riffPrepared)
-        rebuildRiff();
-    riffPrepared = true;
-
-    smoothedPreviewGain.reset (sampleRate, 0.02);
-    const float v = params.previewVolume != nullptr ? params.previewVolume->load() * 0.01f : 0.8f;
-    smoothedPreviewGain.setCurrentAndTargetValue (v);
-    preview.setVolume (v);
-    riff.setVolume (v);
+    return params[(size_t) index]->convertFrom0to1 (modNorm[(size_t) index]);
 }
 
-void FoundryAudioProcessor::releaseResources()
+void CombwarpAudioProcessor::lfoShapeChanged (int lfo)
 {
-    preview.reset();
-    riff.stopAll();
+    lfoTables[(size_t) lfo].build (lfoShapes[(size_t) lfo]);
 }
 
-void FoundryAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+void CombwarpAudioProcessor::setFxOrder (const std::array<int, 4>& order)
+{
+    std::array<bool, 4> seen {};
+    for (int v : order)
+        if (v < 0 || v > 3 || seen[(size_t) v]) return;
+        else seen[(size_t) v] = true;
+    for (int i = 0; i < 4; ++i)
+        fxOrder[(size_t) i] = order[(size_t) i];
+}
+
+std::array<int, 4> CombwarpAudioProcessor::getFxOrder() const
+{
+    return { fxOrder[0].load(), fxOrder[1].load(), fxOrder[2].load(), fxOrder[3].load() };
+}
+
+//==============================================================================
+void CombwarpAudioProcessor::updateModulation (int n, double bpm, bool playing, double ppq)
+{
+    // 1. LFOs, using last sub-block's modulated rates.
+    for (int l = 0; l < kNumLfos; ++l)
+    {
+        const bool sync   = params[(size_t) lfoParam (l, lfoSync)]->getValue() > 0.5f;
+        const bool retrig = params[(size_t) lfoParam (l, lfoRetrig)]->getValue() > 0.5f;
+        const int div     = juce::roundToInt (params[(size_t) lfoParam (l, lfoDiv)]->convertFrom0to1 (params[(size_t) lfoParam (l, lfoDiv)]->getValue()));
+        double& ph = lfoPhaseAcc[(size_t) l];
+
+        if (retriggerPending && retrig)
+            ph = 0.0;
+
+        if (sync)
+        {
+            const double beats = lfoDivBeats (div);
+            if (playing && ! retrig)
+                ph = ppq / beats;
+            else
+                ph += (bpm / 60.0) / beats * n / fs;
+        }
+        else
+        {
+            ph += effective (lfoParam (l, lfoRate)) * n / fs;
+        }
+        ph -= std::floor (ph);
+
+        const double readPhase = ph + effective (lfoParam (l, lfoOffset));
+        const float raw = lfoTables[(size_t) l].lookup (readPhase);
+        const float sm = effective (lfoParam (l, lfoSmooth));
+        const float tau = sm * sm * 0.6f;
+        float& s = lfoSmoothed[(size_t) l];
+        if (tau <= 1.0e-4f) s = raw;
+        else s = raw + (s - raw) * std::exp (-(float) n / (tau * (float) fs));
+
+        sourceValues[(size_t) (srcLfo1 + l)] = s;
+        lfoValue[(size_t) l] = s;
+        lfoPhase[(size_t) l] = (float) (readPhase - std::floor (readPhase));
+    }
+    for (int m = 0; m < kNumMacros; ++m)
+        sourceValues[(size_t) (srcMacro1 + m)] = params[(size_t) (macro1 + m)]->getValue();
+
+    // 2. Base values + modulation.
+    for (int i = 0; i < numParams; ++i)
+        modNorm[(size_t) i] = params[(size_t) i]->getValue();
+
+    for (auto& slot : mods.slots)
+    {
+        const int src = slot.source.load (std::memory_order_relaxed);
+        if (src < 0 || src >= numModSources) continue;
+        const int dst = slot.target.load (std::memory_order_relaxed);
+        if (dst < 0 || dst >= numParams) continue;
+        modNorm[(size_t) dst] += slot.depth.load (std::memory_order_relaxed) * sourceValues[(size_t) src];
+    }
+    for (int i = 0; i < numParams; ++i)
+    {
+        modNorm[(size_t) i] = juce::jlimit (0.0f, 1.0f, modNorm[(size_t) i]);
+        displayNorm[(size_t) i].store (modNorm[(size_t) i], std::memory_order_relaxed);
+    }
+}
+
+void CombwarpAudioProcessor::runFx (float* const* ch, int numCh, int n)
+{
+    auto on = [this] (int p) { return params[(size_t) p]->getValue() > 0.5f; };
+    auto choice = [this] (int p) { return juce::roundToInt (params[(size_t) p]->convertFrom0to1 (params[(size_t) p]->getValue())); };
+
+    for (int slot = 0; slot < 4; ++slot)
+    {
+        switch (fxOrder[(size_t) slot].load (std::memory_order_relaxed))
+        {
+            case 0:
+                if (! on (distOn)) break;
+                dist.type  = choice (distType);
+                dist.drive = effective (distDrive) * 0.01f;
+                dist.outDb = effective (distOut);
+                dist.mix   = effective (distMix) * 0.01f;
+                dist.process (ch, numCh, n);
+                break;
+            case 1:
+                if (! on (filtOn)) break;
+                filter.type   = choice (filtType);
+                filter.cutoff = effective (filtCutoff);
+                filter.res    = effective (filtRes);
+                filter.drive  = effective (filtDrive);
+                filter.morph  = effective (filtMorph);
+                filter.mix    = effective (filtMix) * 0.01f;
+                filter.process (ch, numCh, n);
+                break;
+            case 2:
+                if (! on (ottOn)) break;
+                ott.driveDb = effective (ottDrive);
+                ott.up      = effective (ottUp);
+                ott.down    = effective (ottDown);
+                ott.time    = effective (ottTime);
+                ott.stack   = choice (ottStack);
+                ott.mix     = effective (ottMix) * 0.01f;
+                ott.process (ch, numCh, n);
+                break;
+            case 3:
+                if (! on (eqOn)) break;
+                eq.lo = { choice (eqLoType), effective (eqLoFreq), effective (eqLoQ), effective (eqLoGain) };
+                eq.hi = { choice (eqHiType), effective (eqHiFreq), effective (eqHiQ), effective (eqHiGain) };
+                eq.process (ch, numCh, n);
+                break;
+            default: break;
+        }
+    }
+}
+
+void CombwarpAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
-
     const int numSamples = buffer.getNumSamples();
+    const int numCh = std::min (2, buffer.getNumChannels());
+    for (int c = numCh; c < buffer.getNumChannels(); ++c)
+        buffer.clear (c, 0, numSamples);
+    if (numSamples == 0 || numCh == 0)
+        return;
 
-    // Nothing feeds us, so start from silence every block rather than passing
-    // through whatever the host left in the buffer.
-    buffer.clear();
+    if (numSamples > dryBuffer.getNumSamples())
+    {
+        // Host sent a bigger block than announced: grow (rare, not real-time safe but correct).
+        dryBuffer.setSize (2, numSamples, false, true, true);
+        wetBuffer.setSize (2, numSamples, false, true, true);
+    }
 
-    bool transportPlaying = false;
-    double ppq = 0.0;
-    bool havePpq = false;
-
-    if (auto* ph = getPlayHead())
+    //== transport ===========================================================
+    double bpm = 120.0, ppq = 0.0;
+    bool playing = false;
+    if (testTransport)
+    {
+        bpm = testTransport->bpm; ppq = testTransport->ppq; playing = testTransport->playing;
+    }
+    else if (auto* ph = getPlayHead())
     {
         if (auto pos = ph->getPosition())
         {
-            if (auto bpm = pos->getBpm())
-                hostBpm.store (*bpm);
+            if (auto b = pos->getBpm()) bpm = *b;
+            if (auto p = pos->getPpqPosition()) ppq = *p;
+            playing = pos->getIsPlaying();
+        }
+    }
+    bpm = juce::jlimit (20.0, 999.0, bpm);
 
-            transportPlaying = pos->getIsPlaying();
+    for (const auto meta : midi)
+        if (meta.getMessage().isNoteOn())
+            retriggerPending = true;
+    if (playing && ! wasPlaying)
+        retriggerPending = true;
+    wasPlaying = playing;
 
-            if (auto p = pos->getPpqPosition())
+    for (int c = 0; c < numCh; ++c)
+    {
+        dryBuffer.copyFrom (c, 0, buffer, c, 0, numSamples);
+        wetBuffer.copyFrom (c, 0, buffer, c, 0, numSamples);
+    }
+
+    //== sub-blocks ==========================================================
+    for (int start = 0; start < numSamples; start += kSubBlock)
+    {
+        const int n = std::min (kSubBlock, numSamples - start);
+        const double subPpq = ppq + (double) start / fs * bpm / 60.0;
+
+        updateModulation (n, bpm, playing, subPpq);
+
+        // rotation (phaser rate)
+        const bool rateSyncOn = params[rateSync]->getValue() > 0.5f;
+        const bool rateRetrigOn = params[rateRetrig]->getValue() > 0.5f;
+        dsp::CombSettings s;
+        if (rateSyncOn)
+        {
+            const int div = juce::roundToInt (params[rateDiv]->convertFrom0to1 (params[rateDiv]->getValue()));
+            const double cpb = rateDivCyclesPerBeat (div);
+            s.rotationInc = cpb * bpm / 60.0 / fs;
+            if (playing && ! rateRetrigOn)
+                comb.setRotationPhase (subPpq * cpb);
+        }
+        else
+        {
+            s.rotationInc = effective (rate) / fs;
+        }
+        if (retriggerPending && rateRetrigOn)
+            comb.setRotationPhase (0.0);
+        retriggerPending = false;
+
+        s.stretchHz   = effective (stretch);
+        s.phaseOffset = effective (phase) * (float) (dsp::kPi / 180.0);
+        s.delayMs     = effective (delay);
+        s.widthFreq   = effective (widthFreq);
+        s.pinch       = effective (widthPinch);
+        s.amount      = effective (widthAmount);
+        s.stack       = juce::roundToInt (params[stack]->convertFrom0to1 (params[stack]->getValue()));
+        s.fbOn        = params[fbOn]->getValue() > 0.5f;
+        s.fbAmount    = effective (fbAmount);
+        s.fbDelayMs   = effective (fbDelay);
+        s.fbNegative  = params[fbPolarity]->getValue() > 0.5f;
+        s.fbFreq      = effective (fbFreq);
+        s.fbWidth     = effective (fbWidth);
+        s.clipOn      = params[clipOn]->getValue() > 0.5f;
+        s.clipDriveDb = effective (clipDrive);
+        s.clipCeilDb  = effective (clipCeiling);
+
+        float* wetPtrs[2] = { wetBuffer.getWritePointer (0, start), wetBuffer.getWritePointer (numCh > 1 ? 1 : 0, start) };
+        comb.process (wetPtrs, numCh, n, s);
+
+        // wet gain, DC filter, dry/wet mix
+        wetGainR.set (dsp::dbToGain (effective (wetGain)), n);
+        mixR.set (effective (mix) * 0.01f, n);
+        const bool dc = params[dcFilter]->getValue() > 0.5f;
+        float* outPtrs[2] = { buffer.getWritePointer (0, start), buffer.getWritePointer (numCh > 1 ? 1 : 0, start) };
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = wetGainR.next(), m = mixR.next();
+            for (int c = 0; c < numCh; ++c)
             {
-                ppq = *p;
-                havePpq = true;
+                float w = wetPtrs[c][i] * g;
+                if (dc) w = dcBlock[(size_t) c].hp (w);
+                const float d = dryBuffer.getSample (c, start + i);
+                outPtrs[c][i] = d + (w - d) * m;
+            }
+        }
+
+        runFx (outPtrs, numCh, n);
+
+        // output gain + bypass crossfade
+        outR.set (dsp::dbToGain (effective (outGain)), n);
+        bypassR.set (params[bypass]->getValue() > 0.5f ? 1.0f : 0.0f, n);
+        for (int i = 0; i < n; ++i)
+        {
+            const float o = outR.next(), b = bypassR.next();
+            for (int c = 0; c < numCh; ++c)
+            {
+                const float d = dryBuffer.getSample (c, start + i);
+                float y = outPtrs[c][i] * o;
+                if (! std::isfinite (y)) y = 0.0f;
+                outPtrs[c][i] = y + (d - y) * b;
             }
         }
     }
 
-    // A MIDI note plays the riff from the top for as long as it is held - the
-    // note only says when, never how to transpose. Handy for auditioning a
-    // riff against a beat straight from the piano roll.
-    for (const auto meta : midi)
+    //== meters + analyser ===================================================
+    for (int c = 0; c < 2; ++c)
     {
-        const auto m = meta.getMessage();
-        if (m.isNoteOn())
-        {
-            ++heldNotes;
-            riff.startInternal();
-        }
-        else if (m.isNoteOff())
-        {
-            if (heldNotes > 0 && --heldNotes == 0)
-                riff.stopInternal();
-        }
-        else if (m.isAllNotesOff() || m.isAllSoundOff())
-        {
-            if (heldNotes > 0)
-                riff.stopInternal();
-            heldNotes = 0;
-        }
+        const float pk = buffer.getMagnitude (std::min (c, numCh - 1), 0, numSamples);
+        outPeak[(size_t) c] = std::max (outPeak[(size_t) c].load(), pk);
     }
 
-    if (params.previewVolume != nullptr)
     {
-        const float v = params.previewVolume->load() * 0.01f;
-        smoothedPreviewGain.setTargetValue (v);
-        const float g = smoothedPreviewGain.getNextValue();
-        preview.setVolume (g);
-        riff.setVolume (g);
-        // Advance the rest of the block so the smoother stays in time even
-        // though the players take one gain per block.
-        for (int i = 1; i < numSamples; ++i)
-            smoothedPreviewGain.getNextValue();
+        const auto* l = buffer.getReadPointer (0);
+        const auto* r = buffer.getReadPointer (numCh > 1 ? 1 : 0);
+        int s1, n1, s2, n2;
+        analyserFifo.prepareToWrite (numSamples, s1, n1, s2, n2);
+        for (int i = 0; i < n1; ++i) analyserBuffer[(size_t) (s1 + i)] = 0.5f * (l[i] + r[i]);
+        for (int i = 0; i < n2; ++i) analyserBuffer[(size_t) (s2 + i)] = 0.5f * (l[n1 + i] + r[n1 + i]);
+        analyserFifo.finishedWrite (n1 + n2);
     }
-
-    foundry::RiffEngine::HostInfo host;
-    host.playing  = transportPlaying;
-    host.ppqValid = havePpq;
-    host.ppq      = ppq;
-    host.bpm      = getRiffBpm();
-    riff.process (buffer, host);
-
-    preview.render (buffer);
 }
 
 //==============================================================================
-void FoundryAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+void CombwarpAudioProcessor::setParam (int index, float value)
 {
-    auto state = apvts.copyState();
-    state.setProperty ("uiGenre", (int) uiGenre, nullptr);
-    state.setProperty ("uiBars", uiBars, nullptr);
-    state.setProperty ("uiQuantity", uiQuantity, nullptr);
-    state.setProperty ("renderFull", renderFull, nullptr);
-    state.setProperty ("renderStems", renderStems, nullptr);
-    state.setProperty ("drumPattern", drumPattern.toJson(), nullptr);
-    state.setProperty ("bassPattern", bassPattern.toJson(), nullptr);
-    state.setProperty ("bassUsePattern", bassUsePattern, nullptr);
-    {
-        juce::StringArray drumLockPaths, bassLockPaths;
-        for (auto& l : locks)     drumLockPaths.add (l.locked ? l.path : juce::String());
-        for (auto& l : bassLocks) bassLockPaths.add (l.locked ? l.path : juce::String());
-        state.setProperty ("drumLocks", drumLockPaths.joinIntoString ("\n"), nullptr);
-        state.setProperty ("bassLocks", bassLockPaths.joinIntoString ("\n"), nullptr);
-    }
-    state.setProperty ("lastTab", config.get().lastTab, nullptr);
-    state.setProperty ("followTransport", riff.getFollowHost(), nullptr);
-    state.setProperty ("riffSketch", getSketch().toJson(), nullptr);
-    state.setProperty ("standaloneBpm", standaloneBpm.load(), nullptr);
+    auto* p = params[(size_t) index];
+    p->setValueNotifyingHost (p->convertTo0to1 (value));
+}
 
-    if (auto xml = state.createXml())
+void CombwarpAudioProcessor::resetToInit()
+{
+    for (int i = 0; i < numParams; ++i)
+        params[(size_t) i]->setValueNotifyingHost (params[(size_t) i]->getDefaultValue());
+    mods.clear();
+    for (int l = 0; l < kNumLfos; ++l)
+    {
+        lfoShapes[(size_t) l] = LfoShape::preset (0);
+        lfoShapeChanged (l);
+    }
+    macroNames = { "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
+    setFxOrder ({ 1, 0, 2, 3 });
+    presetName = "Init";
+    ++stateVersion;
+}
+
+juce::ValueTree CombwarpAudioProcessor::captureState() const
+{
+    auto state = const_cast<juce::AudioProcessorValueTreeState&> (apvts).copyState();
+    state.removeChild (state.getChildWithName ("Extra"), nullptr);
+
+    juce::ValueTree extra ("Extra");
+    auto order = getFxOrder();
+    extra.setProperty ("fxOrder", juce::String (order[0]) + "," + juce::String (order[1]) + "," + juce::String (order[2]) + "," + juce::String (order[3]), nullptr);
+    extra.setProperty ("macroNames", macroNames.joinIntoString ("|"), nullptr);
+    extra.setProperty ("preset", presetName, nullptr);
+
+    for (int l = 0; l < kNumLfos; ++l)
+    {
+        juce::ValueTree t ("Lfo");
+        t.setProperty ("index", l, nullptr);
+        t.setProperty ("shape", lfoShapes[(size_t) l].toString(), nullptr);
+        extra.appendChild (t, nullptr);
+    }
+    for (auto& slot : mods.slots)
+    {
+        const int src = slot.source.load(), dst = slot.target.load();
+        if (src < 0 || dst < 0) continue;
+        juce::ValueTree m ("Mod");
+        m.setProperty ("source", src, nullptr);
+        m.setProperty ("target", paramID (dst), nullptr);
+        m.setProperty ("depth", slot.depth.load(), nullptr);
+        extra.appendChild (m, nullptr);
+    }
+    state.appendChild (extra, nullptr);
+    return state;
+}
+
+void CombwarpAudioProcessor::restoreState (const juce::ValueTree& tree)
+{
+    if (! tree.hasType (apvts.state.getType()))
+        return;
+
+    auto copy = tree.createCopy();
+    auto extra = copy.getChildWithName ("Extra");
+    copy.removeChild (extra, nullptr);
+
+    // Parameters missing from an older state fall back to their defaults.
+    for (int i = 0; i < numParams; ++i)
+        params[(size_t) i]->setValueNotifyingHost (params[(size_t) i]->getDefaultValue());
+    apvts.replaceState (copy);
+    for (int i = 0; i < numParams; ++i)
+        params[(size_t) i]->sendValueChangedMessageToListeners (params[(size_t) i]->getValue());
+
+    mods.clear();
+    for (int l = 0; l < kNumLfos; ++l)
+        lfoShapes[(size_t) l] = LfoShape::preset (0);
+    macroNames = { "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
+
+    if (extra.isValid())
+    {
+        auto order = juce::StringArray::fromTokens (extra.getProperty ("fxOrder").toString(), ",", "");
+        if (order.size() == 4)
+            setFxOrder ({ order[0].getIntValue(), order[1].getIntValue(), order[2].getIntValue(), order[3].getIntValue() });
+
+        auto names = juce::StringArray::fromTokens (extra.getProperty ("macroNames").toString(), "|", "");
+        for (int m = 0; m < juce::jmin (4, names.size()); ++m)
+            if (names[m].isNotEmpty()) macroNames.set (m, names[m]);
+
+        presetName = extra.getProperty ("preset", "Init").toString();
+
+        for (auto child : extra)
+        {
+            if (child.hasType ("Lfo"))
+            {
+                const int l = child.getProperty ("index");
+                if (l >= 0 && l < kNumLfos)
+                    lfoShapes[(size_t) l] = LfoShape::fromString (child.getProperty ("shape").toString());
+            }
+            else if (child.hasType ("Mod"))
+            {
+                const int src = child.getProperty ("source");
+                const auto id = child.getProperty ("target").toString();
+                for (int i = 0; i < numParams; ++i)
+                    if (paramID (i) == id && isModulatable (i))
+                        mods.add (src, i, (float) child.getProperty ("depth"));
+            }
+        }
+    }
+    for (int l = 0; l < kNumLfos; ++l)
+        lfoShapeChanged (l);
+    ++stateVersion;
+}
+
+void CombwarpAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    if (auto xml = captureState().createXml())
         copyXmlToBinary (*xml, destData);
 }
 
-void FoundryAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+void CombwarpAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
-    {
-        if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
-
-        auto state = apvts.state;
-        uiGenre = (foundry::Genre) (int) state.getProperty ("uiGenre", (int) uiGenre);
-        uiBars = juce::jlimit (1, 4, (int) state.getProperty ("uiBars", uiBars));
-        uiQuantity = juce::jlimit (1, 50, (int) state.getProperty ("uiQuantity", uiQuantity));
-        renderFull = (bool) state.getProperty ("renderFull", true);
-        renderStems = (bool) state.getProperty ("renderStems", true);
-        config.get().lastTab = (int) state.getProperty ("lastTab", 0) > 0 ? 1 : 0;
-
-        if (auto bj = state.getProperty ("bassPattern").toString(); bj.isNotEmpty())
-            bassPattern = foundry::DrumPattern::fromJson (bj, uiBars);
-        bassUsePattern = (bool) state.getProperty ("bassUsePattern", false);
-
-        auto restoreLocks = [] (const juce::String& joined, auto& target)
-        {
-            const auto paths = juce::StringArray::fromLines (joined);
-            for (size_t i = 0; i < target.size(); ++i)
-            {
-                const auto path = (int) i < paths.size() ? paths[(int) i] : juce::String();
-                target[i].locked = path.isNotEmpty();
-                target[i].path = path;
-                target[i].name = juce::File (path).getFileName();
-            }
-        };
-        restoreLocks (state.getProperty ("bassLocks").toString(), bassLocks);
-        {
-            std::array<foundry::SampleLock, 4> drums {};
-            restoreLocks (state.getProperty ("drumLocks").toString(), drums);
-            for (size_t i = 0; i < 4; ++i)
-                locks[i] = drums[i];
-        }
-
-        const auto json = state.getProperty ("drumPattern").toString();
-        if (json.isNotEmpty())
-            drumPattern = foundry::DrumPattern::fromJson (json, uiBars);
-
-        setFollowTransport ((bool) state.getProperty ("followTransport", riff.getFollowHost()));
-        standaloneBpm.store (juce::jlimit (40.0, 300.0,
-                                           (double) state.getProperty ("standaloneBpm", standaloneBpm.load())));
-
-        // The riff is part of the session: reopening the project brings back
-        // exactly what was in the slots (relinking samples that moved).
-        foundry::RiffSketch restored;
-        if (foundry::RiffSketch::fromJson (state.getProperty ("riffSketch").toString(), restored))
-        {
-            relinkMissingSamples (restored);
-            {
-                const juce::ScopedLock sl (sketchLock);
-                undoStack.clear();
-                redoStack.clear();
-            }
-            setSketch (restored, false);
-        }
-
-        // An editor may already be open on this instance.
-        sendChangeMessage();
-    }
+        restoreState (juce::ValueTree::fromXml (*xml));
 }
 
-juce::AudioProcessorEditor* FoundryAudioProcessor::createEditor()
+juce::AudioProcessorEditor* CombwarpAudioProcessor::createEditor()
 {
-    return new FoundryAudioProcessorEditor (*this);
+    return new CombwarpAudioProcessorEditor (*this);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
-    return new FoundryAudioProcessor();
+    return new CombwarpAudioProcessor();
 }
